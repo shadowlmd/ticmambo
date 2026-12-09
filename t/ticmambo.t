@@ -18,6 +18,7 @@ use Compress::Zlib qw(crc32);
 use FindBin;
 use Scalar::Util ();
 use File::Spec;
+use DBI;
 require Win32 if $^O eq 'MSWin32';
 
 binmode Test::More->builder->$_, ':encoding(console_out)' for qw(output failure_output todo_output);
@@ -26,7 +27,7 @@ my $SCRIPT = catfile($FindBin::Bin, '..', 'ticmambo.pl');
 my $IS_WIN = $^O eq 'MSWin32';
 my $DAY    = 86400;
 
-my ($root, $in, $dest, $corrupt, $log, $stderr);
+my ($root, $in, $dest, $corrupt, $log, $stderr, $db);
 
 # Text file name to file system bytes.
 sub fsn { encode(locale_fs => $_[0]) }
@@ -38,29 +39,24 @@ sub setup {
     $corrupt = catfile($root, 'corrupt');
     $log     = catfile($root, 'ticmambo.log');
     $stderr  = catfile($root, 'stderr.txt');
+    $db      = catfile($root, 'ticmambo.db');
     mkdir $_ or die "mkdir $_: $!" for $in, $dest, $corrupt;
 }
 
 # Runs ticmambo with the base config plus overrides, returns the exit code.
 # _preload is Perl code to run before the script, for simulations.
-# Files are aged by mtime (see age), but outside Windows the script takes
-# the age from ctime, which cannot be set; ctime is replaced with mtime
-# unless _real_ctime is set.
 # _timeout is in seconds; on timeout ticmambo is killed and undef returned.
+# The database is the default one, ticmambo.db next to the config ($db).
 sub run_ticmambo {
     my (%opt) = @_;
     my $preload = delete $opt{_preload};
-    my $real_ctime = delete $opt{_real_ctime};
-    $preload = join ";\n", 'no warnings; *CORE::GLOBAL::stat = sub (;*) { my @s = CORE::stat($_[0]); $s[10] = $s[9] if @s; @s }',
-        $preload // () unless $IS_WIN || $real_ctime;
     my $timeout = delete $opt{_timeout};
     my %cfg = (
-        InboundPath     => $in,
-        DestPath        => $dest,
-        CorruptTicPath  => $corrupt,
-        LogFile         => $log,
-        LogLevel        => 'debug',
-        UseCreationTime => 'No',
+        InboundPath    => $in,
+        DestPath       => $dest,
+        CorruptTicPath => $corrupt,
+        LogFile        => $log,
+        LogLevel       => 'debug',
         %opt,
     );
     my $cfg_file = catfile($root, 'ticmambo.cfg');
@@ -105,21 +101,45 @@ sub run_quiet {
     return $ret;
 }
 
-# Writes raw content to a file (name is text) and optionally makes it old.
+# Writes raw content to a file (name is text) and optionally makes it old:
+# its mtime and, for a tic, how long it has been waiting (see waited).
 sub put {
     my ($dir, $name, $content, $age) = @_;
     my $path = catfile($dir, fsn($name));
     open my $fh, '>:raw', $path or die "$path: $!";
     print $fh $content;
     close $fh;
-    age($path, $age) if $age;
+    if ($age) {
+        my $t = time - $age * $DAY - 60;
+        utime $t, $t, $path or die "utime $path: $!";
+        waited($name, $age) if $name =~ /\.tic\z/i;
+    }
     return $path;
 }
 
-sub age {
-    my ($path, $days) = @_;
-    my $t = time - $days * $DAY - 60;
-    utime $t, $t, $path or die "utime $path: $!";
+sub db_connect {
+    return DBI->connect("dbi:SQLite:dbname=$db", '', '', { RaiseError => 1, PrintError => 0 });
+}
+
+# Records in the database that the tic (name is text) has been waiting for
+# its file and while hidden for $days days.
+sub waited {
+    my ($name, $days) = @_;
+    my $dbh = db_connect();
+    $dbh->do('CREATE TABLE IF NOT EXISTS waiting (tic BLOB NOT NULL, reason TEXT NOT NULL,'
+        . ' since INTEGER NOT NULL, PRIMARY KEY (tic, reason))');
+    $dbh->do('INSERT OR REPLACE INTO waiting VALUES (?, ?, ?)', undef, fsn($name), $_, time - $days * $DAY - 60)
+        for qw(file hidden);
+    $dbh->disconnect;
+}
+
+# Returns the names (as bytes) of the tics in the database, sorted.
+sub db_tics {
+    return [] unless -e $db;
+    my $dbh = db_connect();
+    my $tics = $dbh->selectcol_arrayref('SELECT DISTINCT tic FROM waiting ORDER BY tic');
+    $dbh->disconnect;
+    return $tics;
 }
 
 # Builds a tic from lines; lines are byte strings.
@@ -251,7 +271,7 @@ for my $case (
         run_ticmambo(WaitForFileDays => 3);
         ok(has($in, 'f.zip') && has($in, 'f.tic'), 'young tic waits');
 
-        age(catfile($in, 'f.tic'), 4);
+        waited('f.tic', 4);
         run_ticmambo(WaitForFileDays => 3, DeleteOrphanTics => 'No');
         ok(has($dest, 'f.tic') && !has($in, 'f.tic'), 'old tic moved');
         ok(has($in, 'f.zip') && !has($dest, 'f.zip'), 'file left in place');
@@ -1314,20 +1334,91 @@ SKIP: {
     };
 }
 
-subtest 'UseCreationTime' => sub {
-    # The tic is created now but its mtime is 10 days old, as a mailer
-    # leaves it. Only modification time (No, on Windows) makes it old.
-    for my $use (qw(Yes No)) {
-        setup();
-        put($in, 'f.tic', std_tic('none.zip', 'x'), 10);
-        run_ticmambo(UseCreationTime => $use, WaitForFileDays => 3, _real_ctime => 1);
-        if ($use eq 'No' && $IS_WIN) {
-            ok(has($dest, 'f.tic'), 'No: age taken from modification time');
-        }
-        else {
-            ok(has($in, 'f.tic'), "$use: age taken from creation or inode change time");
-        }
-    }
+subtest 'waiting for the file' => sub {
+    setup();
+    # The file time does not matter: the wait starts when the tic is seen.
+    my $path = put($in, 'f.tic', std_tic('none.zip', 'x'));
+    my $t = time - 10 * $DAY;
+    utime $t, $t, $path or die "utime: $!";
+    run_ticmambo(WaitForFileDays => 3);
+    ok(has($in, 'f.tic'), 'tic with an old file time waits');
+    like(log_text(), qr/f\.tic: File none\.zip: not found, waiting 3 days/, 'wait logged with its length');
+    is_deeply(db_tics(), ['f.tic'], 'tic recorded');
+
+    unlink $log;
+    run_ticmambo(WaitForFileDays => 3, LogLevel => 'info');
+    is(log_text(), '', 'second run: nothing logged at info');
+    run_ticmambo(WaitForFileDays => 3);
+    like(log_text(), qr/f\.tic: File none\.zip: not found, waited 0 hours of 3 days/, 'second run: debug message');
+
+    waited('f.tic', 1.5);
+    run_ticmambo(WaitForFileDays => 1);
+    ok(has($dest, 'f.tic'), 'tic moved when the wait is over');
+    like(log_text(), qr/f\.tic: File none\.zip: not found, waited 1 day 12 hours, moving tic/, 'how long it waited logged');
+    unlike(log_text(), qr/no longer in InboundPath/, 'nothing lost');
+    is_deeply(db_tics(), [], 'record deleted');
+
+    setup();
+    put($in, 'f.tic', std_tic('f.zip', 'x'));
+    run_ticmambo(WaitForFileDays => 3);
+    put($in, 'f.zip', 'x');
+    run_ticmambo(WaitForFileDays => 3);
+    ok(has($dest, 'f.tic') && has($dest, 'f.zip'), 'late file moved with its tic');
+    is_deeply(db_tics(), [], 'record deleted when the file arrives');
+
+    setup();
+    put($in, 'f.tic', std_tic('none.zip', 'x'));
+    put($in, 'g.tic', std_tic('none.zip', 'x'));
+    run_ticmambo(WaitForFileDays => 3);
+    unlink catfile($in, 'f.tic') or die;
+    run_ticmambo(WaitForFileDays => 3);
+    is_deeply(db_tics(), ['g.tic'], 'record of a tic gone from InboundPath deleted');
+    like(log_text(), qr/\[warning\] f\.tic is no longer in InboundPath, forgetting it/, 'lost tic logged');
+
+    # A hidden tic has a record before it turns out to be corrupt.
+    setup();
+    put($in, 'f.tic', 'garbage', 1);
+    run_ticmambo();
+    ok(has($corrupt, 'f.tic'), 'corrupt tic moved');
+    is_deeply(db_tics(), [], 'record of a corrupt tic deleted');
+    unlike(log_text(), qr/no longer in InboundPath/, 'corrupt tic is not lost');
+
+};
+
+# The database must not grow with records added and deleted.
+subtest 'database space is reused' => sub {
+    setup();
+    run_ticmambo();
+    my $dbh = db_connect();
+    is($dbh->selectrow_array('PRAGMA auto_vacuum'), 1, 'auto_vacuum FULL');
+    $dbh->disconnect;
+    my $empty = -s $db;
+    put($in, sprintf('%04d%s.tic', $_, 'x' x 100), std_tic('none.zip', 'x')) for 1 .. 300;
+    run_ticmambo(WaitForFileDays => 3);
+    is(scalar @{db_tics()}, 300, 'tics recorded');
+    ok(-s $db > $empty, 'database grew');
+    unlink glob catfile($in, '*.tic');
+    run_ticmambo(WaitForFileDays => 3);
+    is(scalar @{db_tics()}, 0, 'records deleted');
+    is(-s $db, $empty, 'database shrank back');
+};
+
+subtest 'DatabaseFile' => sub {
+    setup();
+    my $other = catfile($root, 'other.sqlite');
+    put($in, 'f.tic', std_tic('none.zip', 'x'));
+    is(run_ticmambo(DatabaseFile => $other, WaitForFileDays => 3), 0, 'exit code');
+    ok(-e $other && !-e $db, 'database created where set');
+
+    setup();
+    put($in, 'f.tic', std_tic('none.zip', 'x'));
+    is(run_ticmambo(DatabaseFile => catfile($root, 'no', 'such.db')), 1, 'cannot open: exit code 1');
+    like(log_text(), qr/cannot open DatabaseFile/, 'cannot open: logged');
+    ok(has($in, 'f.tic'), 'cannot open: tic left alone');
+
+    setup();
+    is(run_ticmambo(DatabaseFile => catfile($root, 'a;b.db')), 1, "';' in the name: exit code 1");
+    like(stderr_text(), qr/must not contain ';'/, "';' in the name: reported");
 };
 
 SKIP: {

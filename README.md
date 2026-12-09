@@ -28,7 +28,8 @@ the file echo processor only gets pairs that are already known to be good.
 TicMambo handles every `*.tic` file in `InboundPath`:
 
 1. **Hidden tic** (Windows). A tic with the hidden attribute may still be
-   being received, so it is skipped for `WaitForHiddenTicDays` days.
+   being received, so it is skipped for `WaitForHiddenTicDays` days from
+   the run that first found it hidden.
 2. **Corrupt tic.** The tic is larger than `MaxTicSize`, contains NUL
    characters, has none of `File`, `Lfile` and `Fullname`, has no `Crc`,
    has a `Size` that is not a decimal number or a `Crc` that is not a
@@ -47,9 +48,12 @@ TicMambo handles every `*.tic` file in `InboundPath`:
    the tic. If a file or tic with the same name is already in `DestPath`,
    the pair is left for the next run (see `OverwriteExisting`). A pair is
    never split.
-5. **No match.** A tic without a matching file waits `WaitForFileDays` days,
-   then it is moved to `DestPath` alone or deleted (see `DeleteOrphanTics`).
-   Files that don't match are never touched.
+5. **No match.** A tic without a matching file waits `WaitForFileDays` days
+   from the run that first found it without one, then it is moved to
+   `DestPath` alone or deleted (see `DeleteOrphanTics`). The wait is logged
+   when it starts and when it ends. Files that don't match are never
+   touched. When each tic started waiting is kept in an SQLite database
+   (`DatabaseFile`).
 
 Nothing in `DestPath` is left hidden: the hidden attribute is cleared on
 every file and tic moved there.
@@ -65,11 +69,12 @@ Perl 5.16 or later with the following modules:
   `File::Temp`, `FindBin`, `POSIX`, `Unicode::Normalize` (part of standard
   Perl);
 - `Encode::Locale`;
+- `DBI` and `DBD::SQLite`;
 - `Win32` and `Win32::File` (Windows only).
 
-Strawberry Perl includes all of them. On Linux, `Encode::Locale` is usually
-available as a distribution package (for example `libencode-locale-perl` on
-Debian and Ubuntu).
+Strawberry Perl includes all of them. On Linux, the others are usually
+available as distribution packages (for example `libencode-locale-perl` and
+`libdbd-sqlite3-perl` on Debian and Ubuntu).
 
 ## Usage
 

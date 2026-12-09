@@ -13,7 +13,10 @@
 use 5.016;
 use warnings;
 
+our $VERSION = '1.0.0';
+
 use Cwd qw(abs_path);
+use DBI;
 use Encode qw(decode encode find_encoding);
 use Encode::Locale;
 use File::Spec;
@@ -30,11 +33,6 @@ if ($IS_WIN) {
     require Win32::File;
 }
 
-# Perl's stat has no birth time; on Linux it is available via statx(2).
-my $SYS_statx = $^O eq 'linux' && eval { require 'syscall.ph'; SYS_statx() };
-use constant { AT_FDCWD => -100, STATX_BTIME => 0x800, STX_BTIME_OFFSET => 80 };
-use constant LITTLE_ENDIAN => pack('L', 1) eq pack('V', 1);
-
 my %LEVELS = (error => 0, warning => 1, info => 2, debug => 3);
 
 # Keyword => [type, default]. Types: dir, path, bool, days, int, charset,
@@ -44,7 +42,6 @@ my %OPTIONS = (
     DestPath               => ['dir',     undef],
     TicCharset             => ['charset', find_encoding('cp866')],
     IgnoreCase             => ['bool',    $IS_WIN ? 1 : 0],
-    UseCreationTime        => ['bool',    1],
     WaitForFileDays        => ['days',    3],
     DeleteOrphanTics       => ['bool',    0],
     WaitForHiddenTicDays   => ['days',    7],
@@ -55,12 +52,15 @@ my %OPTIONS = (
     MaxTicSize             => ['int',     65536],
     CorruptTicAction       => ['action',  'move'],
     CorruptTicPath         => ['dir',     undef],
+    DatabaseFile           => ['path',    undef],
     LogFile                => ['path',    undef],
     LogLevel               => ['level',   'info'],
 );
 
 my %cfg;
 my $log_fh;
+my $db;
+my $now = time;
 # Set when a tic that may be good is left in InboundPath because DestPath
 # is not empty yet or because of an error that may be temporary: running
 # again after the file echo processor may move it to DestPath.
@@ -85,18 +85,36 @@ else {
     $log_fh = \*STDERR;
 }
 
-logmsg('debug', 'started, config ' . disp($cfg_file));
+logmsg('debug', "TicMambo $VERSION started, config " . disp($cfg_file));
+
+eval { open_db(); 1 } or do {
+    chomp(my $err = $@);
+    logmsg('error', 'cannot open DatabaseFile ' . disp($cfg{DatabaseFile}) . ": $err");
+    exit 1;
+};
 
 opendir(my $dh, $cfg{InboundPath}) or do {
     # It was a directory when the config was loaded, so this may be temporary.
     logmsg('error', 'cannot read InboundPath ' . disp($cfg{InboundPath}) . ": $!, exit code 2");
     exit 2;
 };
-# Tics are handled as they are read. An entry moved away in the meantime
-# may still be returned; process_tic skips what is no longer there.
-while (defined(my $e = readdir $dh)) {
-    process_tic($e) if $e =~ /\.tic\z/i;
-}
+# The whole run is one transaction: if it is interrupted, the database is
+# left as the previous run left it.
+eval {
+    # Tics are handled as they are read. An entry moved away in the
+    # meantime may still be returned; process_tic skips what is no longer
+    # there.
+    while (defined(my $e = readdir $dh)) {
+        process_tic($e) if $e =~ /\.tic\z/i;
+    }
+    forget_lost();
+    $db->commit;
+    1;
+} or do {
+    chomp(my $err = $@);
+    logmsg('error', 'database error: ' . $err);
+    exit 1;
+};
 closedir $dh;
 
 logmsg('info', 'some tics are left for the next run, exit code 2') if $rerun;
@@ -134,6 +152,10 @@ sub load_config {
     for my $name (keys %OPTIONS) {
         $cfg{$name} = $OPTIONS{$name}[1] unless exists $cfg{$name};
     }
+    # ticmambo.cfg -> ticmambo.db
+    $cfg{DatabaseFile} //= $file =~ s/(?:\.[^.\/\\]*)?\z/.db/r;
+    # DBD::SQLite splits its connection string at ';'.
+    die "'DatabaseFile' must not contain ';'\n" if $cfg{DatabaseFile} =~ /;/;
 
     for my $name (qw(InboundPath DestPath)) {
         die "'$name' is not set\n" unless defined $cfg{$name};
@@ -195,33 +217,64 @@ sub is_regular {
     return $!{ENOENT} ? 0 : undef;
 }
 
-sub age_days {
-    my ($path) = @_;
-    my @st = stat $path or return 0;
-    my $time;
-    if ($cfg{UseCreationTime}) {
-        # On Win32 Perl reports the creation time as ctime.
-        $time = $IS_WIN ? $st[10] : birth_time($path);
-    }
-    # Mailers such as binkd set mtime to the sender's file time. Outside
-    # Windows ctime is used instead: it changes when the received file is
-    # renamed into the inbound.
-    $time = $IS_WIN ? $st[9] : $st[10] unless defined $time;
-    return (time - $time) / 86400;
+# The database remembers since when each tic in InboundPath has been
+# waiting, for each reason: 'hidden' or 'file' (for its file). auto_vacuum
+# returns the space of deleted records to the file system.
+sub open_db {
+    # SQLite takes file names in UTF-8 on Windows.
+    my $name = $IS_WIN ? encode('UTF-8', disp($cfg{DatabaseFile})) : $cfg{DatabaseFile};
+    $db = DBI->connect("dbi:SQLite:dbname=$name", '', '',
+        { RaiseError => 1, PrintError => 0, AutoCommit => 1 });
+    # Takes effect only in a new database, before the table is created.
+    $db->do('PRAGMA auto_vacuum = FULL');
+    $db->do('CREATE TABLE IF NOT EXISTS waiting (tic BLOB NOT NULL, reason TEXT NOT NULL,'
+        . ' since INTEGER NOT NULL, PRIMARY KEY (tic, reason))');
+    $db->begin_work;
 }
 
-# Returns the birth time from statx(2), or undef if it is not available.
-sub birth_time {
-    my ($path) = @_;
-    return undef unless $SYS_statx;
+# Returns how many days the tic has been waiting for $reason, and true if
+# it starts waiting now.
+sub waiting {
+    my ($tic, $reason) = @_;
+    my ($since) = $db->selectrow_array('SELECT since FROM waiting WHERE tic = ? AND reason = ?',
+        undef, $tic, $reason);
+    return (($now - $since) / 86400, 0) if defined $since;
+    $db->do('INSERT INTO waiting (tic, reason, since) VALUES (?, ?, ?)', undef, $tic, $reason, $now);
+    return (0, 1);
+}
 
-    my $buf = "\0" x 256;    # sizeof(struct statx)
-    return undef if syscall($SYS_statx, AT_FDCWD, $path, 0, STATX_BTIME, $buf) != 0;
-    return undef unless unpack('L', $buf) & STATX_BTIME;
-    # stx_btime.tv_sec is a native s64, unpacked in halves for 32-bit perls.
-    my $sec = substr($buf, STX_BTIME_OFFSET, 8);
-    my ($lo, $hi) = LITTLE_ENDIAN ? unpack('Ll', $sec) : reverse unpack('lL', $sec);
-    return $hi * 2**32 + $lo;
+# Called when the tic leaves InboundPath.
+sub forget {
+    my ($tic) = @_;
+    $db->do('DELETE FROM waiting WHERE tic = ?', undef, $tic);
+}
+
+# Deletes the records of tics that are no longer in InboundPath. A tic is
+# forgotten when it is moved or deleted, so this happens only if it was
+# removed by someone else or a run was interrupted after moving it.
+sub forget_lost {
+    # Deleting the row just read is safe in SQLite; the rows of one tic
+    # come together and DISTINCT returns it once.
+    my $sth = $db->prepare('SELECT DISTINCT tic FROM waiting');
+    $sth->execute;
+    while (my ($tic) = $sth->fetchrow_array) {
+        next if lstat File::Spec->catfile($cfg{InboundPath}, $tic);
+        if ($!{ENOENT}) {
+            logmsg('warning', disp($tic) . ' is no longer in InboundPath, forgetting it');
+            forget($tic);
+        }
+        else {
+            logmsg('error', 'cannot stat ' . disp($tic) . ": $!");
+        }
+    }
+}
+
+# Days as "2 days 5 hours".
+sub duration {
+    my $hours = int($_[0] * 24);
+    my ($d, $h) = (int($hours / 24), $hours % 24);
+    my $s = sub { "$_[0] $_[1]" . ($_[0] == 1 ? '' : 's') };
+    return join ' ', ($d ? $s->($d, 'day') : ()), ($h || !$d ? $s->($h, 'hour') : ());
 }
 
 sub is_hidden {
@@ -256,7 +309,7 @@ sub process_tic {
         return;
     }
 
-    if (is_hidden($tic_path) && age_days($tic_path) < $cfg{WaitForHiddenTicDays}) {
+    if (is_hidden($tic_path) && (waiting($tic, 'hidden'))[0] < $cfg{WaitForHiddenTicDays}) {
         logmsg('debug', "$tic_disp is hidden, skipping");
         return;
     }
@@ -345,6 +398,7 @@ sub process_tic {
         logmsg('info', "$tic_disp: " . disp($file) . ' is good, moving'
             . ($dest_name eq $file ? '' : ' as ' . disp($dest_name)));
         return unless move_files($cfg{DestPath}, [$file_path, $dest_name], [$tic_path, $tic]);
+        forget($tic);
         if ($cfg{TouchFiles}) {
             utime undef, undef, File::Spec->catfile($cfg{DestPath}, $dest_name)
                 or logmsg('warning', "cannot touch " . disp($dest_name) . ": $!");
@@ -367,16 +421,26 @@ sub process_tic {
         # Running again will not change this.
         logmsg('error', "$tic_disp: $why, skipping");
     }
-    elsif (age_days($tic_path) < $cfg{WaitForFileDays}) {
-        logmsg('info', "$tic_disp: $why, waiting");
-    }
-    elsif ($cfg{DeleteOrphanTics}) {
-        logmsg('info', "$tic_disp: $why, deleting tic");
-        delete_file($tic_path);
-    }
     else {
-        logmsg('info', "$tic_disp: $why, moving tic");
-        move_files($cfg{DestPath}, [$tic_path, $tic]);
+        my ($days, $new) = waiting($tic, 'file');
+        if ($days < $cfg{WaitForFileDays}) {
+            # Logged once, when the tic starts waiting.
+            if ($new) {
+                logmsg('info', "$tic_disp: $why, waiting " . duration($cfg{WaitForFileDays}));
+            }
+            else {
+                logmsg('debug', "$tic_disp: $why, waited " . duration($days)
+                    . ' of ' . duration($cfg{WaitForFileDays}));
+            }
+        }
+        elsif ($cfg{DeleteOrphanTics}) {
+            logmsg('info', "$tic_disp: $why, waited " . duration($days) . ', deleting tic');
+            forget($tic) if delete_file($tic_path);
+        }
+        else {
+            logmsg('info', "$tic_disp: $why, waited " . duration($days) . ', moving tic');
+            forget($tic) if move_files($cfg{DestPath}, [$tic_path, $tic]);
+        }
     }
 }
 
@@ -644,10 +708,10 @@ sub delete_file {
     my ($path) = @_;
     if (unlink $path) {
         logmsg('debug', 'deleted ' . disp($path));
+        return 1;
     }
-    else {
-        logmsg('error', 'cannot delete ' . disp($path) . ": $!");
-    }
+    logmsg('error', 'cannot delete ' . disp($path) . ": $!");
+    return 0;
 }
 
 sub corrupt_tic {
@@ -656,11 +720,12 @@ sub corrupt_tic {
     my $action = $cfg{CorruptTicAction};
 
     logmsg('warning', disp($tic) . ": corrupt tic ($why), action: $action");
+    # A hidden tic may have a record.
     if ($action eq 'delete') {
-        delete_file($tic_path);
+        forget($tic) if delete_file($tic_path);
     }
     elsif ($action eq 'move') {
-        move_files($cfg{CorruptTicPath}, [$tic_path, $tic]);
+        forget($tic) if move_files($cfg{CorruptTicPath}, [$tic_path, $tic]);
     }
     return;
 }
