@@ -19,6 +19,7 @@ use FindBin;
 use Scalar::Util ();
 use File::Spec;
 use DBI;
+use IPC::Open3 qw(open3);
 require Win32 if $^O eq 'MSWin32';
 
 binmode Test::More->builder->$_, ':encoding(console_out)' for qw(output failure_output todo_output);
@@ -74,17 +75,11 @@ sub run_ticmambo {
         my $pre = put($root, 'preload.pl', "$preload;\n" . '$0 = shift; do $0; die $@ if $@; die "$0: $!" if $!;' . "\n");
         splice @cmd, 1, 0, $pre;
     }
-    return exit_code(run_quiet(@cmd)) unless $timeout || $background;
-    # alarm does not interrupt system(), but it does interrupt waitpid.
-    my $pid = fork // die "fork: $!";
-    unless ($pid) {
-        open STDERR, '>>', $stderr or die "$stderr: $!";
-        exec @cmd or die "exec: $!";
-    }
+    my $pid = spawn(@cmd);
     return $pid if $background;
     my $done = eval {
         local $SIG{ALRM} = sub { die "timeout\n" };
-        alarm $timeout;
+        alarm($timeout // 0);
         waitpid $pid, 0;
         alarm 0;
         1;
@@ -101,14 +96,20 @@ sub exit_code {
     return $status & 127 ? undef : $status >> 8;
 }
 
-# Runs a command like system, with its stderr appended to $stderr: it is
-# shown only if a check fails.
+# Starts a command and returns its pid. Its output is appended to $stderr:
+# it is shown only if a check fails. Not fork: on Windows that is a thread,
+# and redirecting its STDERR redirects the test's own. open3 closes the
+# handles given to it.
+sub spawn {
+    open my $null, '<', File::Spec->devnull or die "devnull: $!";
+    open my $err, '>>', $stderr or die "$stderr: $!";
+    return open3('<&' . fileno($null), '>&' . fileno($err), undef, @_);
+}
+
+# Runs a command like system, see spawn.
 sub run_quiet {
-    open my $saved, '>&', \*STDERR or die "dup STDERR: $!";
-    open STDERR, '>>', $stderr or die "$stderr: $!";
-    my $ret = system(@_);
-    open STDERR, '>&', $saved or die "restore STDERR: $!";
-    return $ret;
+    waitpid spawn(@_), 0;
+    return $?;
 }
 
 # Writes raw content to a file (name is text). With $age, the file must be
@@ -201,9 +202,17 @@ sub slurp {
     return $d;
 }
 
-sub log_text { decode('UTF-8', slurp($log) // '') }
+# Reads a text file with either line ends, on any platform.
+sub slurp_text {
+    my ($path, $enc) = @_;
+    open my $fh, "<:raw:crlf:encoding($enc)", $path or return '';
+    local $/;
+    return scalar <$fh>;
+}
 
-sub stderr_text { decode(locale => slurp($stderr) // '') }
+sub log_text { slurp_text($log, 'UTF-8') }
+
+sub stderr_text { slurp_text($stderr, 'locale') }
 
 # A failed check is followed at once by the log and stderr of the run it
 # checked.
@@ -1623,7 +1632,7 @@ subtest 'config errors' => sub {
     $error->({ DestPath => "$in/../in" }, $same->(qw(DestPath InboundPath)), 'DestPath is InboundPath, other spelling');
     $error->({ CorruptTicPath => $in }, $same->(qw(CorruptTicPath InboundPath)), 'CorruptTicPath is InboundPath');
     $error->({ CorruptTicPath => $dest }, $same->(qw(CorruptTicPath DestPath)), 'CorruptTicPath is DestPath');
-    mkdir catfile($root, 'IN') or die $!;
+    -d catfile($root, 'IN') or mkdir catfile($root, 'IN') or die $!;
     $error->({ DestPath => catfile($root, 'IN') }, $same->(qw(DestPath InboundPath)),
         'DestPath is InboundPath but for case');
     if ($IS_WIN) {
