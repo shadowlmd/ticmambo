@@ -28,14 +28,16 @@ the file echo processor only gets pairs that are already known to be good.
 TicMambo handles every `*.tic` file in `InboundPath`:
 
 1. **Hidden tic** (Windows). A tic with the hidden attribute may still be
-   being received, so it is skipped for `WaitForHiddenTicDays` days.
-2. **Corrupt tic.** The tic is larger than `MaxTicSize`, contains NUL
-   characters, has none of `File`, `Lfile` and `Fullname`, has no `Crc`,
-   has a `Size` that is not a decimal number or a `Crc` that is not a
-   hexadecimal number of up to 8 digits, or names a file with a path, a
-   drive letter, control characters, `.`, `..`, a device name such as `CON`
-   or `NUL`, or another tic. Such a tic is moved to `CorruptTicPath`,
-   deleted, or left in place, depending on `CorruptTicAction`.
+   being received, so it is skipped for `WaitForHiddenTicDays` days from
+   the run that first found it hidden.
+2. **Corrupt tic.** The tic is larger than `MaxTicSize`, is not valid in
+   `TicCharset`, contains NUL characters, has none of `File`, `Lfile` and
+   `Fullname`, has no `Crc`, has a `Size` that is not a decimal number or a
+   `Crc` that is not a hexadecimal number of up to 8 digits, or names a
+   file with a path, a drive letter, control characters, `.`, `..`, a
+   device name such as `CON` or `NUL`, or another tic. Such a tic is moved
+   to `CorruptTicPath`, deleted, or left in place, depending on
+   `CorruptTicAction`.
 3. **Looking for the file.** The file is looked for by `Lfile` (or
    `Fullname`), then by `File`. Copies that the mailer renamed because a
    file with the same name already existed are found too, in all binkd
@@ -47,9 +49,12 @@ TicMambo handles every `*.tic` file in `InboundPath`:
    the tic. If a file or tic with the same name is already in `DestPath`,
    the pair is left for the next run (see `OverwriteExisting`). A pair is
    never split.
-5. **No match.** A tic without a matching file waits `WaitForFileDays` days,
-   then it is moved to `DestPath` alone or deleted (see `DeleteOrphanTics`).
-   Files that don't match are never touched.
+5. **No match.** A tic without a matching file waits `WaitForFileDays` days
+   from the run that first found it without one, then it is moved to
+   `DestPath` alone or deleted (see `DeleteOrphanTics`). The wait is logged
+   when it starts and when it ends. Files that don't match are never
+   touched. When each tic started waiting is kept in an SQLite database
+   (`DatabaseFile`).
 
 Nothing in `DestPath` is left hidden: the hidden attribute is cleared on
 every file and tic moved there.
@@ -65,11 +70,14 @@ Perl 5.16 or later with the following modules:
   `File::Temp`, `FindBin`, `POSIX`, `Unicode::Normalize` (part of standard
   Perl);
 - `Encode::Locale`;
+- `DBI` and `DBD::SQLite`;
+- `Time::Duration`;
 - `Win32` and `Win32::File` (Windows only).
 
-Strawberry Perl includes all of them. On Linux, `Encode::Locale` is usually
-available as a distribution package (for example `libencode-locale-perl` on
-Debian and Ubuntu).
+Strawberry Perl includes all of them but `Time::Duration`, which can be
+installed with `cpanm Time::Duration`. On Linux, the others are usually
+available as distribution packages (for example `libencode-locale-perl`,
+`libdbd-sqlite3-perl` and `libtime-duration-perl` on Debian and Ubuntu).
 
 ## Usage
 
@@ -82,9 +90,9 @@ Without an argument, `ticmambo.cfg` next to the script is used. Copy
 `DestPath` as the inbound in your file echo processor's config.
 
 Run TicMambo right before the file echo processor, for example from the
-same script or scheduler job. Do not start it from a mailer that can run
-several sessions at once: TicMambo has no locking, and two copies running
-at the same time get in each other's way.
+same script or scheduler job. Two copies with the same `DatabaseFile` never
+run at the same time: the second one waits for the first for up to 30
+seconds, then exits with an error without touching anything.
 
 The exit code is 0 after a normal run, 1 on an error, and 2 in the cases
 described below. Problems with individual tics and files are logged and do
@@ -102,7 +110,7 @@ reruns: if the cause does not go away, TicMambo returns 2 every time.
 All keywords are described in [ticmambo.cfg.sample](ticmambo.cfg.sample).
 Only `InboundPath`, `DestPath` and, with the default `CorruptTicAction Move`,
 `CorruptTicPath` are required. `DestPath` and `CorruptTicPath` must be
-different from `InboundPath`.
+different from `InboundPath` and from each other.
 
 ## Logging
 

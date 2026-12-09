@@ -20,8 +20,8 @@ InboundPath d:\fido\inbound
 DestPath d:\fido\inbound\fecho
 
 ; Encoding of file names in tics. Names are converted from it to the file
-; system encoding. A tic that is not valid in this encoding is logged and
-; left alone. Default: cp866.
+; system encoding. A tic that is not valid in this encoding is corrupt.
+; Default: cp866.
 ;
 ;TicCharset cp866
 
@@ -32,18 +32,10 @@ DestPath d:\fido\inbound\fecho
 ;
 ;IgnoreCase Yes
 
-; Which time stamp of a tic gives its age (see WaitForFileDays and
-; WaitForHiddenTicDays). Yes - its creation time. No - its modification
-; time on Windows and its inode change time (ctime) elsewhere. Creation
-; time is supported on Windows and on Linux (via statx(2), if syscall.ph is
-; available and the file system stores creation time); where it is not,
-; ctime is used. Default: Yes.
-;
-;UseCreationTime Yes
-
-; How many days a tic waits for a file that matches its Crc and Size.
-; After that the tic is moved to DestPath without a file or deleted (see
-; DeleteOrphanTics). Default: 3.
+; How many days a tic waits for a file that matches its Crc and Size,
+; counted from the run that first found it without one. The wait is logged
+; when it starts and when it ends. After that the tic is moved to DestPath
+; without a file or deleted (see DeleteOrphanTics). Default: 3.
 ;
 ;WaitForFileDays 3
 
@@ -54,9 +46,10 @@ DestPath d:\fido\inbound\fecho
 ;DeleteOrphanTics No
 
 ; Windows: how many days to skip a tic that has the hidden attribute,
-; since it may still be being received. After that it is processed as
-; usual. 0 - do not skip. Files and tics moved to DestPath always have the
-; attribute cleared. Default: 7.
+; since it may still be being received, counted from the run that first
+; found it hidden. After that it is processed as usual. 0 - do not skip.
+; Files and tics moved to DestPath always have the attribute cleared.
+; Default: 7.
 ;
 ;WaitForHiddenTicDays 7
 
@@ -95,11 +88,11 @@ DestPath d:\fido\inbound\fecho
 ;MaxTicSize 65536
 
 ; What to do with corrupt tics. A tic is corrupt if it is larger than
-; MaxTicSize, contains NUL characters, has no File, Lfile or Fullname, has
-; no Crc, has a Size that is not a decimal number or a Crc that is not a
-; hexadecimal number of up to 8 digits, or names a file with a path, a
-; drive letter, control characters, '.', '..', a device name such as CON
-; or NUL, or a name ending in .tic.
+; MaxTicSize, is not valid in TicCharset, contains NUL characters, has no
+; File, Lfile or Fullname, has no Crc, has a Size that is not a decimal
+; number or a Crc that is not a hexadecimal number of up to 8 digits, or
+; names a file with a path, a drive letter, control characters, '.', '..',
+; a device name such as CON or NUL, or a name ending in .tic.
 ;   Move   - move to CorruptTicPath;
 ;   Delete - delete;
 ;   Keep   - leave in place (log only).
@@ -108,9 +101,20 @@ DestPath d:\fido\inbound\fecho
 ;CorruptTicAction Move
 
 ; Directory where corrupt tics are moved. Required with CorruptTicAction
-; Move. Must be different from InboundPath.
+; Move. Must be different from InboundPath and DestPath.
 ;
 CorruptTicPath d:\fido\inbound\corrupt
+
+; SQLite database where TicMambo remembers since when each tic has been
+; waiting (see WaitForFileDays and WaitForHiddenTicDays). Created if it does
+; not exist. Its directory must be writable: SQLite creates a journal file
+; next to it during each run. Use a separate file for each config: a run
+; forgets the tics that are not in its own InboundPath. A second copy of
+; TicMambo started with the same file waits for the first one for up to 30
+; seconds, then exits with an error. Must not contain ';'.
+; Default: the config file name with the extension .db (ticmambo.db).
+;
+;DatabaseFile d:\fido\ticmambo.db
 
 ; Log file, written in UTF-8. If not set, the log goes to stderr.
 ;

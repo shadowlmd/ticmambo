@@ -12,8 +12,13 @@
 
 use 5.016;
 use warnings;
+use constant DAY => 86400;
+
+our $VERSION = '1.0.0';
 
 use Cwd qw(abs_path);
+use DBI;
+use DBD::SQLite::Constants qw(SQLITE_BUSY);
 use Encode qw(decode encode find_encoding);
 use Encode::Locale;
 use File::Spec;
@@ -22,6 +27,7 @@ use File::Temp qw(tempfile);
 use FindBin;
 use Compress::Zlib qw(crc32);
 use POSIX qw(strftime);
+use Time::Duration qw(duration);
 use Unicode::Normalize qw(NFC);
 
 my $IS_WIN = $^O eq 'MSWin32';
@@ -30,24 +36,18 @@ if ($IS_WIN) {
     require Win32::File;
 }
 
-# Perl's stat has no birth time; on Linux it is available via statx(2).
-my $SYS_statx = $^O eq 'linux' && eval { require 'syscall.ph'; SYS_statx() };
-use constant { AT_FDCWD => -100, STATX_BTIME => 0x800, STX_BTIME_OFFSET => 80 };
-use constant LITTLE_ENDIAN => pack('L', 1) eq pack('V', 1);
-
 my %LEVELS = (error => 0, warning => 1, info => 2, debug => 3);
 
-# Keyword => [type, default]. Types: dir, path, bool, days, int, charset,
-# level, action.
+# Keyword => [type, default]. Types: dir, path, bool, int, charset, level,
+# action.
 my %OPTIONS = (
     InboundPath            => ['dir',     undef],
     DestPath               => ['dir',     undef],
     TicCharset             => ['charset', find_encoding('cp866')],
     IgnoreCase             => ['bool',    $IS_WIN ? 1 : 0],
-    UseCreationTime        => ['bool',    1],
-    WaitForFileDays        => ['days',    3],
+    WaitForFileDays        => ['int',     3],
     DeleteOrphanTics       => ['bool',    0],
-    WaitForHiddenTicDays   => ['days',    7],
+    WaitForHiddenTicDays   => ['int',     7],
     TouchFiles             => ['bool',    0],
     FixShortName           => ['bool',    0],
     AddFullname            => ['bool',    0],
@@ -55,12 +55,15 @@ my %OPTIONS = (
     MaxTicSize             => ['int',     65536],
     CorruptTicAction       => ['action',  'move'],
     CorruptTicPath         => ['dir',     undef],
+    DatabaseFile           => ['path',    undef],
     LogFile                => ['path',    undef],
     LogLevel               => ['level',   'info'],
 );
 
 my %cfg;
 my $log_fh;
+my $db;
+my $now = time;
 # Set when a tic that may be good is left in InboundPath because DestPath
 # is not empty yet or because of an error that may be temporary: running
 # again after the file echo processor may move it to DestPath.
@@ -85,18 +88,38 @@ else {
     $log_fh = \*STDERR;
 }
 
-logmsg('debug', 'started, config ' . disp($cfg_file));
+logmsg('debug', "TicMambo $VERSION started, config " . disp($cfg_file));
+
+eval { open_db(); 1 } or do {
+    # $@ repeats the file name, as bytes.
+    my $err = $DBI::errstr // $@ =~ s/\s+\z//r;
+    $err .= ', another copy of TicMambo is probably running' if ($DBI::err // 0) == SQLITE_BUSY;
+    logmsg('error', 'cannot open DatabaseFile ' . disp($cfg{DatabaseFile}) . ": $err");
+    exit 1;
+};
 
 opendir(my $dh, $cfg{InboundPath}) or do {
     # It was a directory when the config was loaded, so this may be temporary.
     logmsg('error', 'cannot read InboundPath ' . disp($cfg{InboundPath}) . ": $!, exit code 2");
     exit 2;
 };
-# Tics are handled as they are read. An entry moved away in the meantime
-# may still be returned; process_tic skips what is no longer there.
-while (defined(my $e = readdir $dh)) {
-    process_tic($e) if $e =~ /\.tic\z/i;
-}
+# The whole run is one transaction: if it is interrupted, the database is
+# left as the previous run left it.
+eval {
+    # Tics are handled as they are read. An entry moved away in the
+    # meantime may still be returned; process_tic skips what is no longer
+    # there.
+    while (defined(my $e = readdir $dh)) {
+        process_tic($e) if $e =~ /\.tic\z/i;
+    }
+    forget_lost();
+    $db->commit;
+    1;
+} or do {
+    chomp(my $err = $@);
+    logmsg('error', "run aborted: $err");
+    exit 1;
+};
 closedir $dh;
 
 logmsg('info', 'some tics are left for the next run, exit code 2') if $rerun;
@@ -134,6 +157,10 @@ sub load_config {
     for my $name (keys %OPTIONS) {
         $cfg{$name} = $OPTIONS{$name}[1] unless exists $cfg{$name};
     }
+    # ticmambo.cfg -> ticmambo.db
+    $cfg{DatabaseFile} //= $file =~ s/(?:\.[^.\/\\]*)?\z/.db/r;
+    # DBD::SQLite splits its connection string at ';'.
+    die "'DatabaseFile' must not contain ';'\n" if $cfg{DatabaseFile} =~ /;/;
 
     for my $name (qw(InboundPath DestPath)) {
         die "'$name' is not set\n" unless defined $cfg{$name};
@@ -149,10 +176,13 @@ sub load_config {
         $real = Win32::GetLongPathName($real) // $real if $IS_WIN;
         $real{$name} = fc NFC(disp($real));
     }
-    # Files must not be moved to the directory they are taken from. Paths
-    # are compared ignoring case, whatever the file system.
-    for my $to (grep { defined $real{$_} } qw(DestPath CorruptTicPath)) {
-        die "'$to' must not be the same directory as 'InboundPath'\n" if $real{$to} eq $real{InboundPath};
+    # Files must not be moved to the directory they are taken from, and
+    # corrupt tics must not get to the file echo processor. Paths are
+    # compared ignoring case, whatever the file system.
+    for my $pair ([qw(DestPath InboundPath)], [qw(CorruptTicPath InboundPath)], [qw(CorruptTicPath DestPath)]) {
+        my ($to, $from) = @$pair;
+        die "'$to' must not be the same directory as '$from'\n"
+            if defined $real{$to} && $real{$to} eq $real{$from};
     }
 }
 
@@ -166,7 +196,7 @@ sub parse_value {
         return 0 if $value =~ /^no\z/i;
         return undef;
     }
-    return $value =~ /^[0-9]+\z/ ? $value + 0 : undef if $type eq 'days' || $type eq 'int';
+    return $value =~ /^[0-9]+\z/ ? $value + 0 : undef if $type eq 'int';
     return find_encoding($value) if $type eq 'charset';
     return exists $LEVELS{lc $value} ? lc $value : undef if $type eq 'level';
     return $value =~ /^(?:move|delete|keep)\z/i ? lc $value : undef if $type eq 'action';
@@ -195,33 +225,68 @@ sub is_regular {
     return $!{ENOENT} ? 0 : undef;
 }
 
-sub age_days {
-    my ($path) = @_;
-    my @st = stat $path or return 0;
-    my $time;
-    if ($cfg{UseCreationTime}) {
-        # On Win32 Perl reports the creation time as ctime.
-        $time = $IS_WIN ? $st[10] : birth_time($path);
-    }
-    # Mailers such as binkd set mtime to the sender's file time. Outside
-    # Windows ctime is used instead: it changes when the received file is
-    # renamed into the inbound.
-    $time = $IS_WIN ? $st[9] : $st[10] unless defined $time;
-    return (time - $time) / 86400;
+# The database remembers since when each tic in InboundPath has been
+# waiting, for each reason: 'hidden' or 'file' (for its file). auto_vacuum
+# returns the space of deleted records to the file system.
+#
+# The whole run is one write transaction, started here before anything is
+# done, so it also keeps a second copy of TicMambo with the same database
+# from running at the same time: that copy waits for up to
+# sqlite_busy_timeout and then fails.
+sub open_db {
+    # SQLite takes file names in UTF-8 on Windows.
+    my $name = $IS_WIN ? encode('UTF-8', disp($cfg{DatabaseFile})) : $cfg{DatabaseFile};
+    $db = DBI->connect("dbi:SQLite:dbname=$name", '', '', { RaiseError => 1, PrintError => 0, AutoCommit => 1 });
+    # 30 s, in milliseconds, as documented. It is also the default of
+    # DBD::SQLite.
+    $db->sqlite_busy_timeout(30_000);
+    # Takes effect only in a new database, before the table is created, and
+    # only outside a transaction. On an existing database it is still a
+    # short write, so a second copy already waits here.
+    $db->do('PRAGMA auto_vacuum = FULL');
+    # DBD::SQLite starts it as BEGIN IMMEDIATE, which takes the write lock,
+    # but only with the next statement.
+    $db->begin_work;
+    $db->do('CREATE TABLE IF NOT EXISTS waiting (tic TEXT NOT NULL, reason TEXT NOT NULL,'
+        . ' since INTEGER NOT NULL, PRIMARY KEY (tic, reason))');
 }
 
-# Returns the birth time from statx(2), or undef if it is not available.
-sub birth_time {
-    my ($path) = @_;
-    return undef unless $SYS_statx;
+# Returns how many seconds the tic has been waiting for $reason, and true
+# if it starts waiting now.
+sub waiting {
+    my ($tic, $reason) = @_;
+    my ($since) = $db->selectrow_array('SELECT since FROM waiting WHERE tic = ? AND reason = ?',
+        undef, $tic, $reason);
+    # The clock may have been set back.
+    return ($now > $since ? $now - $since : 0, 0) if defined $since;
+    $db->do('INSERT INTO waiting (tic, reason, since) VALUES (?, ?, ?)', undef, $tic, $reason, $now);
+    return (0, 1);
+}
 
-    my $buf = "\0" x 256;    # sizeof(struct statx)
-    return undef if syscall($SYS_statx, AT_FDCWD, $path, 0, STATX_BTIME, $buf) != 0;
-    return undef unless unpack('L', $buf) & STATX_BTIME;
-    # stx_btime.tv_sec is a native s64, unpacked in halves for 32-bit perls.
-    my $sec = substr($buf, STX_BTIME_OFFSET, 8);
-    my ($lo, $hi) = LITTLE_ENDIAN ? unpack('Ll', $sec) : reverse unpack('lL', $sec);
-    return $hi * 2**32 + $lo;
+# Called when the tic leaves InboundPath.
+sub forget {
+    my ($tic) = @_;
+    $db->do('DELETE FROM waiting WHERE tic = ?', undef, $tic);
+}
+
+# Deletes the records of tics that are no longer in InboundPath. A tic is
+# forgotten when it is moved or deleted, so this happens only if it was
+# removed by someone else or a run was interrupted after moving it.
+sub forget_lost {
+    # Deleting the rows of the tic just read does not disturb the scan: the
+    # rows of one tic come together and DISTINCT returns it once.
+    my $sth = $db->prepare('SELECT DISTINCT tic FROM waiting');
+    $sth->execute;
+    while (my ($tic) = $sth->fetchrow_array) {
+        next if lstat File::Spec->catfile($cfg{InboundPath}, $tic);
+        if ($!{ENOENT}) {
+            logmsg('warning', disp($tic) . ' is no longer in InboundPath, forgetting it');
+            forget($tic);
+        }
+        else {
+            logmsg('error', 'cannot stat ' . disp($tic) . ": $!");
+        }
+    }
 }
 
 sub is_hidden {
@@ -233,11 +298,11 @@ sub is_hidden {
 
 sub unhide {
     my ($path) = @_;
-    return unless is_hidden($path);
     my $attr;
-    Win32::File::GetAttributes($path, $attr)
-        && Win32::File::SetAttributes($path, $attr & ~Win32::File::HIDDEN())
-        or logmsg('warning', 'cannot clear hidden attribute of ' . disp($path));
+    my $ok = Win32::File::GetAttributes($path, $attr);
+    return if $ok && !($attr & Win32::File::HIDDEN());
+    $ok &&= Win32::File::SetAttributes($path, $attr & ~Win32::File::HIDDEN());
+    logmsg('warning', 'cannot clear hidden attribute of ' . disp($path)) unless $ok;
 }
 
 sub process_tic {
@@ -252,35 +317,34 @@ sub process_tic {
         return;
     }
     unless ($regular) {
-        logmsg('debug', "$tic_disp is not a regular file, skipping");
+        logmsg('debug', "$tic_disp is gone or not a regular file, skipping");
         return;
     }
 
-    if (is_hidden($tic_path) && age_days($tic_path) < $cfg{WaitForHiddenTicDays}) {
+    if ($cfg{WaitForHiddenTicDays} && is_hidden($tic_path)
+        && (waiting($tic, 'hidden'))[0] < $cfg{WaitForHiddenTicDays} * DAY)
+    {
         logmsg('debug', "$tic_disp is hidden, skipping");
         return;
     }
 
+    my $size = (-s $tic_path) || 0;
+    return corrupt_tic($tic, "size $size exceeds MaxTicSize") if $size > $cfg{MaxTicSize};
     open my $fh, '<:raw', $tic_path or do {
         logmsg('error', "cannot open $tic_disp: $!");
         $rerun = 1;
         return;
     };
     my $data;
-    unless (defined(read $fh, $data, $cfg{MaxTicSize} + 1)) {
+    unless (defined(read $fh, $data, $size)) {
         logmsg('error', "cannot read $tic_disp: $!");
         $rerun = 1;
         return;
     }
     close $fh;
-    return corrupt_tic($tic, 'size ' . (-s $tic_path) . ' exceeds MaxTicSize')
-        if length $data > $cfg{MaxTicSize};
 
     my $text = eval { $cfg{TicCharset}->decode($data, Encode::FB_CROAK | Encode::LEAVE_SRC) };
-    unless (defined $text) {
-        logmsg('error', "$tic_disp: not valid in TicCharset, skipping");
-        return;
-    }
+    return corrupt_tic($tic, 'not valid in TicCharset') unless defined $text;
     return corrupt_tic($tic, 'contains NUL characters') if $text =~ /\0/;
     $text =~ s/^\x{FEFF}//;
 
@@ -301,7 +365,7 @@ sub process_tic {
             return corrupt_tic($tic, "file name '$name' $why");
         }
     }
-    return corrupt_tic($tic, 'no File or Lfile') unless length $long || length $short;
+    return corrupt_tic($tic, 'no File, Lfile or Fullname') unless length $long || length $short;
     return corrupt_tic($tic, "invalid Size '$kw{size}'")
         if defined $kw{size} && $kw{size} !~ /^[0-9]+\z/;
     return corrupt_tic($tic, 'no Crc') unless length($kw{crc} // '');
@@ -316,21 +380,20 @@ sub process_tic {
     $short = '' if length $long && name_key($short) eq name_key($long);
     my ($l, $l_fs, $l_why) = tic_name($long);
     my ($s, $s_fs, $s_why) = tic_name($short);
-    my $unread;
-    my $copies = sub {
-        my ($name, $fs_name) = @_;
-        return sub {
-            my ($have) = @_;
-            # The names themselves are looked for in their own passes.
-            return undef if (defined $l && $have eq $l) || (defined $s && $have eq $s);
-            return is_renamed_copy($have, $name) ? $fs_name : undef;
-        };
-    };
-    my $found = eval {
-        (defined $l && (find_file(\%kw, \$l_why, \$unread, sub { $_[0] eq $l ? $_[1] : undef })
-            || find_file(\%kw, undef, \$unread, $copies->($l, $l_fs))))
-        || (defined $s && (find_file(\%kw, \$s_why, \$unread, sub { $_[0] eq $s ? $_[1] : undef })
-            || find_file(\%kw, undef, \$unread, $copies->($s, $s_fs))))
+    my ($unread, $found);
+    eval {
+        for my $n (grep { defined $_->[0] } [$l, $l_fs, \$l_why], [$s, $s_fs, \$s_why]) {
+            my ($name, $fs_name, $why) = @$n;
+            $found = find_file(\%kw, $why, \$unread, sub { $_[0] eq $name ? $_[1] : undef })
+                || find_file(\%kw, undef, \$unread, sub {
+                    my ($have) = @_;
+                    # The names themselves are looked for in their own passes.
+                    return undef if (defined $l && $have eq $l) || (defined $s && $have eq $s);
+                    return is_renamed_copy($have, $name) ? $fs_name : undef;
+                })
+                and last;
+        }
+        1;
     };
     if ($@) {
         # Without a full search the tic must not be taken for an orphan.
@@ -345,6 +408,7 @@ sub process_tic {
         logmsg('info', "$tic_disp: " . disp($file) . ' is good, moving'
             . ($dest_name eq $file ? '' : ' as ' . disp($dest_name)));
         return unless move_files($cfg{DestPath}, [$file_path, $dest_name], [$tic_path, $tic]);
+        forget($tic);
         if ($cfg{TouchFiles}) {
             utime undef, undef, File::Spec->catfile($cfg{DestPath}, $dest_name)
                 or logmsg('warning', "cannot touch " . disp($dest_name) . ": $!");
@@ -362,21 +426,26 @@ sub process_tic {
         logmsg('info', "$tic_disp: $why, not all files could be checked, skipping");
         $rerun = 1;
     }
-    elsif ((length $long && !defined $l) || (length $short && !defined $s)) {
-        # The file may be there under a name that cannot be looked for.
-        # Running again will not change this.
-        logmsg('error', "$tic_disp: $why, skipping");
-    }
-    elsif (age_days($tic_path) < $cfg{WaitForFileDays}) {
-        logmsg('info', "$tic_disp: $why, waiting");
-    }
-    elsif ($cfg{DeleteOrphanTics}) {
-        logmsg('info', "$tic_disp: $why, deleting tic");
-        delete_file($tic_path);
-    }
     else {
-        logmsg('info', "$tic_disp: $why, moving tic");
-        move_files($cfg{DestPath}, [$tic_path, $tic]);
+        my $wait = $cfg{WaitForFileDays} * DAY;
+        my ($waited, $new) = waiting($tic, 'file');
+        if ($waited < $wait) {
+            # Logged once, when the tic starts waiting.
+            if ($new) {
+                logmsg('info', "$tic_disp: $why, waiting " . duration($wait));
+            }
+            else {
+                logmsg('debug', "$tic_disp: $why, waited " . duration($waited) . ' of ' . duration($wait));
+            }
+        }
+        elsif ($cfg{DeleteOrphanTics}) {
+            logmsg('info', "$tic_disp: $why, waited " . duration($waited) . ', deleting tic');
+            forget($tic) if delete_file($tic_path);
+        }
+        else {
+            logmsg('info', "$tic_disp: $why, waited " . duration($waited) . ', moving tic');
+            forget($tic) if move_files($cfg{DestPath}, [$tic_path, $tic]);
+        }
     }
 }
 
@@ -496,16 +565,12 @@ sub name_key {
 
 # Returns a name from a tic as it is compared with names on disk (see
 # name_key) and in the file system encoding; or undef, undef and the reason
-# why it cannot be looked for; or nothing for an empty name.
+# why it is not looked for; or nothing for an empty name. A name that cannot
+# be represented in the file system encoding cannot be on disk, and a copy
+# found by it could not be given that name in DestPath.
 sub tic_name {
     my ($name) = @_;
     return unless length $name;
-    # No file on disk can have such a name; the mailer stored it under
-    # some other one.
-    if ($IS_WIN) {
-        return (undef, undef, 'ends with a dot or space, impossible on Windows') if $name =~ /[. ]\z/;
-        return (undef, undef, 'contains one of <>"|?*, impossible on Windows') if $name =~ /[<>"|?*]/;
-    }
     my $fs_name = eval { encode(locale_fs => $name, Encode::FB_CROAK | Encode::LEAVE_SRC) };
     return (undef, undef, 'cannot be represented in the file system encoding') unless defined $fs_name;
     return (name_key($name), $fs_name);
@@ -634,7 +699,7 @@ sub move_files {
         push @moved, [$src, $dst];
     }
     # The file echo processor must not overlook anything in DestPath.
-    if ($dir eq $cfg{DestPath}) {
+    if ($IS_WIN && $dir eq $cfg{DestPath}) {
         unhide($_->[1]) for @moved;
     }
     return 1;
@@ -644,10 +709,10 @@ sub delete_file {
     my ($path) = @_;
     if (unlink $path) {
         logmsg('debug', 'deleted ' . disp($path));
+        return 1;
     }
-    else {
-        logmsg('error', 'cannot delete ' . disp($path) . ": $!");
-    }
+    logmsg('error', 'cannot delete ' . disp($path) . ": $!");
+    return 0;
 }
 
 sub corrupt_tic {
@@ -656,11 +721,12 @@ sub corrupt_tic {
     my $action = $cfg{CorruptTicAction};
 
     logmsg('warning', disp($tic) . ": corrupt tic ($why), action: $action");
+    # The tic may have a record.
     if ($action eq 'delete') {
-        delete_file($tic_path);
+        forget($tic) if delete_file($tic_path);
     }
     elsif ($action eq 'move') {
-        move_files($cfg{CorruptTicPath}, [$tic_path, $tic]);
+        forget($tic) if move_files($cfg{CorruptTicPath}, [$tic_path, $tic]);
     }
     return;
 }
