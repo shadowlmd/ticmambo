@@ -1,4 +1,4 @@
 .vscode/
 ticmambo.cfg
-ticmambo.db
+ticmambo.db*
 *.log

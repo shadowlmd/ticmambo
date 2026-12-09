@@ -12,12 +12,13 @@
 
 use 5.016;
 use warnings;
-use constant { SQLITE_BUSY => 5, DAY => 86400 };
+use constant DAY => 86400;
 
 our $VERSION = '1.0.0';
 
 use Cwd qw(abs_path);
 use DBI;
+use DBD::SQLite::Constants qw(SQLITE_BUSY);
 use Encode qw(decode encode find_encoding);
 use Encode::Locale;
 use File::Spec;
@@ -160,7 +161,6 @@ sub load_config {
     $cfg{DatabaseFile} //= $file =~ s/(?:\.[^.\/\\]*)?\z/.db/r;
     # DBD::SQLite splits its connection string at ';'.
     die "'DatabaseFile' must not contain ';'\n" if $cfg{DatabaseFile} =~ /;/;
-    die "'DatabaseFile' must not be the config file\n" if $cfg{DatabaseFile} eq $file;
 
     for my $name (qw(InboundPath DestPath)) {
         die "'$name' is not set\n" unless defined $cfg{$name};
@@ -176,10 +176,13 @@ sub load_config {
         $real = Win32::GetLongPathName($real) // $real if $IS_WIN;
         $real{$name} = fc NFC(disp($real));
     }
-    # Files must not be moved to the directory they are taken from. Paths
-    # are compared ignoring case, whatever the file system.
-    for my $to (grep { defined $real{$_} } qw(DestPath CorruptTicPath)) {
-        die "'$to' must not be the same directory as 'InboundPath'\n" if $real{$to} eq $real{InboundPath};
+    # Files must not be moved to the directory they are taken from, and
+    # corrupt tics must not get to the file echo processor. Paths are
+    # compared ignoring case, whatever the file system.
+    for my $pair ([qw(DestPath InboundPath)], [qw(CorruptTicPath InboundPath)], [qw(CorruptTicPath DestPath)]) {
+        my ($to, $from) = @$pair;
+        die "'$to' must not be the same directory as '$from'\n"
+            if defined $real{$to} && $real{$to} eq $real{$from};
     }
 }
 
@@ -234,7 +237,8 @@ sub open_db {
     # SQLite takes file names in UTF-8 on Windows.
     my $name = $IS_WIN ? encode('UTF-8', disp($cfg{DatabaseFile})) : $cfg{DatabaseFile};
     $db = DBI->connect("dbi:SQLite:dbname=$name", '', '', { RaiseError => 1, PrintError => 0, AutoCommit => 1 });
-    # Milliseconds. DBD::SQLite ignores it as an attribute of connect.
+    # 30 s, in milliseconds, as documented. It is also the default of
+    # DBD::SQLite.
     $db->sqlite_busy_timeout(30_000);
     # Takes effect only in a new database, before the table is created, and
     # only outside a transaction.
@@ -268,8 +272,8 @@ sub forget {
 # forgotten when it is moved or deleted, so this happens only if it was
 # removed by someone else or a run was interrupted after moving it.
 sub forget_lost {
-    # Deleting the row just read is safe in SQLite; the rows of one tic
-    # come together and DISTINCT returns it once.
+    # Deleting the rows of the tic just read does not disturb the scan: the
+    # rows of one tic come together and DISTINCT returns it once.
     my $sth = $db->prepare('SELECT DISTINCT tic FROM waiting');
     $sth->execute;
     while (my ($tic) = $sth->fetchrow_array) {
@@ -323,26 +327,23 @@ sub process_tic {
         return;
     }
 
+    my $size = (-s $tic_path) || 0;
+    return corrupt_tic($tic, "size $size exceeds MaxTicSize") if $size > $cfg{MaxTicSize};
     open my $fh, '<:raw', $tic_path or do {
         logmsg('error', "cannot open $tic_disp: $!");
         $rerun = 1;
         return;
     };
     my $data;
-    unless (defined(read $fh, $data, $cfg{MaxTicSize} + 1)) {
+    unless (defined(read $fh, $data, $size)) {
         logmsg('error', "cannot read $tic_disp: $!");
         $rerun = 1;
         return;
     }
     close $fh;
-    return corrupt_tic($tic, 'size ' . (-s $tic_path) . ' exceeds MaxTicSize')
-        if length $data > $cfg{MaxTicSize};
 
     my $text = eval { $cfg{TicCharset}->decode($data, Encode::FB_CROAK | Encode::LEAVE_SRC) };
-    unless (defined $text) {
-        logmsg('error', "$tic_disp: not valid in TicCharset, skipping");
-        return;
-    }
+    return corrupt_tic($tic, 'not valid in TicCharset') unless defined $text;
     return corrupt_tic($tic, 'contains NUL characters') if $text =~ /\0/;
     $text =~ s/^\x{FEFF}//;
 
@@ -378,21 +379,20 @@ sub process_tic {
     $short = '' if length $long && name_key($short) eq name_key($long);
     my ($l, $l_fs, $l_why) = tic_name($long);
     my ($s, $s_fs, $s_why) = tic_name($short);
-    my $unread;
-    my $copies = sub {
-        my ($name, $fs_name) = @_;
-        return sub {
-            my ($have) = @_;
-            # The names themselves are looked for in their own passes.
-            return undef if (defined $l && $have eq $l) || (defined $s && $have eq $s);
-            return is_renamed_copy($have, $name) ? $fs_name : undef;
-        };
-    };
-    my $found = eval {
-        (defined $l && (find_file(\%kw, \$l_why, \$unread, sub { $_[0] eq $l ? $_[1] : undef })
-            || find_file(\%kw, undef, \$unread, $copies->($l, $l_fs))))
-        || (defined $s && (find_file(\%kw, \$s_why, \$unread, sub { $_[0] eq $s ? $_[1] : undef })
-            || find_file(\%kw, undef, \$unread, $copies->($s, $s_fs))))
+    my ($unread, $found);
+    eval {
+        for my $n (grep { defined $_->[0] } [$l, $l_fs, \$l_why], [$s, $s_fs, \$s_why]) {
+            my ($name, $fs_name, $why) = @$n;
+            $found = find_file(\%kw, $why, \$unread, sub { $_[0] eq $name ? $_[1] : undef })
+                || find_file(\%kw, undef, \$unread, sub {
+                    my ($have) = @_;
+                    # The names themselves are looked for in their own passes.
+                    return undef if (defined $l && $have eq $l) || (defined $s && $have eq $s);
+                    return is_renamed_copy($have, $name) ? $fs_name : undef;
+                })
+                and last;
+        }
+        1;
     };
     if ($@) {
         # Without a full search the tic must not be taken for an orphan.
@@ -720,7 +720,7 @@ sub corrupt_tic {
     my $action = $cfg{CorruptTicAction};
 
     logmsg('warning', disp($tic) . ": corrupt tic ($why), action: $action");
-    # A hidden tic may have a record.
+    # The tic may have a record.
     if ($action eq 'delete') {
         forget($tic) if delete_file($tic_path);
     }
