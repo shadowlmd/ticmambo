@@ -101,24 +101,41 @@ sub run_quiet {
     return $ret;
 }
 
-# Writes raw content to a file (name is text) and optionally makes it old:
-# its mtime and, for a tic, how long it has been waiting (see waited).
+# Writes raw content to a file (name is text). With $age, the file must be
+# a tic in InboundPath, and it is made to have been waiting for so many
+# days (see waited).
 sub put {
     my ($dir, $name, $content, $age) = @_;
     my $path = catfile($dir, fsn($name));
     open my $fh, '>:raw', $path or die "$path: $!";
     print $fh $content;
     close $fh;
-    if ($age) {
-        my $t = time - $age * $DAY - 60;
-        utime $t, $t, $path or die "utime $path: $!";
-        waited($name, $age) if $name =~ /\.tic\z/i;
-    }
+    waited($name, $age) if $age;
+    return $path;
+}
+
+sub set_mtime {
+    my ($path, $days) = @_;
+    my $t = time - $days * $DAY;
+    utime $t, $t, $path or die "utime $path: $!";
     return $path;
 }
 
 sub db_connect {
-    return DBI->connect("dbi:SQLite:dbname=$db", '', '', { RaiseError => 1, PrintError => 0 });
+    my ($file) = @_;
+    return DBI->connect('dbi:SQLite:dbname=' . ($file // $db), '', '', { RaiseError => 1, PrintError => 0 });
+}
+
+# The table as ticmambo.pl creates it; the test 'database schema' checks
+# that they are the same.
+my $SCHEMA = 'CREATE TABLE waiting (tic TEXT NOT NULL, reason TEXT NOT NULL,'
+    . ' since INTEGER NOT NULL, PRIMARY KEY (tic, reason))';
+
+sub db_schema {
+    my $dbh = db_connect(@_);
+    my ($sql) = $dbh->selectrow_array("SELECT sql FROM sqlite_master WHERE name = 'waiting'");
+    $dbh->disconnect;
+    return $sql;
 }
 
 # Records in the database that the tic (name is text) has been waiting for
@@ -126,8 +143,7 @@ sub db_connect {
 sub waited {
     my ($name, $days) = @_;
     my $dbh = db_connect();
-    $dbh->do('CREATE TABLE IF NOT EXISTS waiting (tic BLOB NOT NULL, reason TEXT NOT NULL,'
-        . ' since INTEGER NOT NULL, PRIMARY KEY (tic, reason))');
+    $dbh->do($SCHEMA =~ s/^CREATE TABLE /CREATE TABLE IF NOT EXISTS /r);
     $dbh->do('INSERT OR REPLACE INTO waiting VALUES (?, ?, ?)', undef, fsn($name), $_, time - $days * $DAY - 60)
         for qw(file hidden);
     $dbh->disconnect;
@@ -157,6 +173,13 @@ sub std_tic {
 }
 
 sub has { -e catfile($_[0], fsn($_[1])) }
+
+# Returns the names in a directory as text, sorted.
+sub dir_names {
+    my ($dir) = @_;
+    opendir my $dh, $dir or die "$dir: $!";
+    return [sort map { decode(locale_fs => $_) } grep { !/^\.\.?\z/ } readdir $dh];
+}
 
 sub slurp {
     my ($path) = @_;
@@ -266,7 +289,7 @@ for my $case (
     my ($label, $tic) = @$case;
     subtest "non-matching file: $label" => sub {
         setup();
-        put($in, 'f.zip', 'abcd', 10);
+        put($in, 'f.zip', 'abcd');
         put($in, 'f.tic', $tic->(), 1);
         run_ticmambo(WaitForFileDays => 3);
         ok(has($in, 'f.zip') && has($in, 'f.tic'), 'young tic waits');
@@ -277,7 +300,7 @@ for my $case (
         ok(has($in, 'f.zip') && !has($dest, 'f.zip'), 'file left in place');
 
         setup();
-        put($in, 'f.zip', 'abcd', 10);
+        put($in, 'f.zip', 'abcd');
         put($in, 'f.tic', $tic->(), 4);
         run_ticmambo(WaitForFileDays => 3, DeleteOrphanTics => 'Yes');
         ok(!has($in, 'f.tic') && !has($dest, 'f.tic'), 'old tic deleted');
@@ -439,7 +462,7 @@ subtest 'several tics for one file: the matching one wins' => sub {
     for my $order (['a.tic', 'b.tic'], ['b.tic', 'a.tic']) {
         my ($bad, $good) = @$order;
         setup();
-        put($in, 'f.zip', 'real content', 1);
+        put($in, 'f.zip', 'real content');
         put($in, $bad,  tic_text('File f.zip', 'Size 12', 'Crc 12345678'), 1);
         put($in, $good, std_tic('f.zip', 'real content'), 1);
         run_ticmambo(WaitForFileDays => 7);
@@ -673,11 +696,11 @@ SKIP: {
         local $ENV{LC_ALL} = 'C';
         my $tic = tic_text('File TEST.ZIP', 'Lfile ' . encode('cp866', 'Тест.zip'), 'Crc ' . crc('x'));
         setup();
-        put($in, 'f.tic', $tic, 10);
-        is(run_ticmambo(WaitForFileDays => 3, DeleteOrphanTics => 'Yes'), 0, 'exit code');
-        ok(has($in, 'f.tic'), 'old tic not taken for an orphan');
-        like(log_text(), qr/\[error\] f\.tic: Lfile .*: cannot be represented in the file system encoding; File TEST\.ZIP: not found, skipping/,
-            'error logged');
+        put($in, 'f.tic', $tic);
+        is(run_ticmambo(WaitForFileDays => 3), 0, 'exit code');
+        ok(has($in, 'f.tic'), 'tic waits as any other');
+        like(log_text(), qr/\[info\] f\.tic: Lfile .*: cannot be represented in the file system encoding; File TEST\.ZIP: not found, waiting 3 days/,
+            'reason logged');
 
         setup();
         put($in, 'TEST.ZIP', 'x');
@@ -716,19 +739,18 @@ subtest 'tic not valid in TicCharset is left alone' => sub {
 
 SKIP: {
     skip 'Win32 only', 1 unless $IS_WIN;
+    # Such a name is simply not found.
     subtest 'names impossible on Windows' => sub {
         setup();
         put($in, 'file.zip', 'x');
         put($in, 'f.tic', tic_text('Lfile file.zip.', 'Crc ' . crc('x')), 10);
         is(run_ticmambo(WaitForFileDays => 3, DeleteOrphanTics => 'Yes'), 0, 'dot at the end: exit code');
-        ok(has($in, 'f.tic') && has($in, 'file.zip'), 'dot at the end: old tic not taken for an orphan');
-        like(log_text(), qr/\[error\] f\.tic: Lfile file\.zip\.: ends with a dot or space/, 'dot at the end: error logged');
+        ok(!has($in, 'f.tic') && has($in, 'file.zip'), 'dot at the end: orphan deleted, file.zip untouched');
 
         setup();
         put($in, 'f.tic', tic_text('Lfile what?.zip', 'Crc ' . crc('x')), 10);
         is(run_ticmambo(WaitForFileDays => 3, DeleteOrphanTics => 'Yes'), 0, 'question mark: exit code');
-        ok(has($in, 'f.tic'), 'question mark: old tic not taken for an orphan');
-        like(log_text(), qr/\[error\] f\.tic: Lfile what\?\.zip: contains one of/, 'question mark: error logged');
+        ok(!has($in, 'f.tic'), 'question mark: orphan deleted');
     };
 }
 
@@ -1088,14 +1110,14 @@ subtest 'read errors' => sub {
 
 subtest 'TouchFiles' => sub {
     setup();
-    put($in, 'f.zip', 'x', 10);
-    put($in, 'f.tic', std_tic('f.zip', 'x'), 10);
+    set_mtime(put($in, 'f.zip', 'x'), 10);
+    put($in, 'f.tic', std_tic('f.zip', 'x'));
     run_ticmambo(TouchFiles => 'Yes');
     ok(time - (stat catfile($dest, 'f.zip'))[9] < 120, 'Yes: file mtime is now');
 
     setup();
-    put($in, 'f.zip', 'x', 10);
-    put($in, 'f.tic', std_tic('f.zip', 'x'), 10);
+    set_mtime(put($in, 'f.zip', 'x'), 10);
+    put($in, 'f.tic', std_tic('f.zip', 'x'));
     run_ticmambo(TouchFiles => 'No');
     ok(time - (stat catfile($dest, 'f.zip'))[9] > 9 * $DAY, 'No: mtime preserved');
 
@@ -1117,11 +1139,11 @@ subtest 'AddFullname' => sub {
 
     setup();
     put($in, 'Длинное имя.zip', $c);
-    put($in, 'f.tic', $tic, 10);
+    set_mtime(put($in, 'f.tic', $tic), 10);
     run_ticmambo(AddFullname => 'Yes');
     is(slurp(catfile($dest, 'f.tic')), $want, 'Fullname added after Lfile, the rest intact');
     ok(time - (stat catfile($dest, 'f.tic'))[9] > 9 * $DAY, 'tic mtime preserved');
-    ok(!has($dest, 'f.tic.tmp'), 'no temporary file left');
+    is_deeply(dir_names($dest), [sort 'f.tic', 'Длинное имя.zip'], 'no temporary file left');
     like(log_text(), qr/f\.tic: added Fullname/, 'logged');
 
     setup();
@@ -1349,12 +1371,12 @@ subtest 'waiting for the file' => sub {
     run_ticmambo(WaitForFileDays => 3, LogLevel => 'info');
     is(log_text(), '', 'second run: nothing logged at info');
     run_ticmambo(WaitForFileDays => 3);
-    like(log_text(), qr/f\.tic: File none\.zip: not found, waited 0 hours of 3 days/, 'second run: debug message');
+    like(log_text(), qr/f\.tic: File none\.zip: not found, waited \d+ seconds? of 3 days/, 'second run: debug message');
 
     waited('f.tic', 1.5);
     run_ticmambo(WaitForFileDays => 1);
     ok(has($dest, 'f.tic'), 'tic moved when the wait is over');
-    like(log_text(), qr/f\.tic: File none\.zip: not found, waited 1 day 12 hours, moving tic/, 'how long it waited logged');
+    like(log_text(), qr/f\.tic: File none\.zip: not found, waited 1 day and 12 hours, moving tic/, 'how long it waited logged');
     unlike(log_text(), qr/no longer in InboundPath/, 'nothing lost');
     is_deeply(db_tics(), [], 'record deleted');
 
@@ -1417,8 +1439,71 @@ subtest 'DatabaseFile' => sub {
     ok(has($in, 'f.tic'), 'cannot open: tic left alone');
 
     setup();
+    is(run_ticmambo(DatabaseFile => catfile($root, fsn('нет'), fsn('база.db'))), 1, 'non-ASCII name: exit code 1');
+    like(log_text(), qr{cannot open DatabaseFile \S*нет\S+база\.db: unable to open database file$}m,
+        'non-ASCII name: reported readably, once');
+
+    setup();
     is(run_ticmambo(DatabaseFile => catfile($root, 'a;b.db')), 1, "';' in the name: exit code 1");
     like(stderr_text(), qr/must not contain ';'/, "';' in the name: reported");
+
+    setup();
+    is(run_ticmambo(DatabaseFile => catfile($root, 'ticmambo.cfg')), 1, 'the config itself: exit code 1');
+    like(stderr_text(), qr/must not be the config file/, 'the config itself: reported');
+};
+
+subtest 'database schema' => sub {
+    setup();
+    run_ticmambo();
+    is(db_schema(), $SCHEMA, 'the tests create the same table as ticmambo.pl');
+};
+
+subtest 'second copy waits for the first' => sub {
+    # The first copy is played by a transaction held here; the second one
+    # waits for 0.2 s instead of 30.
+    my $short_wait = 'require DBI; DBI->install_driver("SQLite"); no warnings;'
+        . ' my $t = \&DBI::db::sqlite_busy_timeout; *DBI::db::sqlite_busy_timeout = sub { $t->($_[0], 200) }';
+    setup();
+    run_ticmambo();
+    put($in, 'f.zip', 'x');
+    put($in, 'f.tic', std_tic('f.zip', 'x'));
+    my $first = db_connect();
+    $first->do('BEGIN IMMEDIATE');
+    is(run_ticmambo(_preload => $short_wait), 1, 'busy: exit code 1');
+    like(log_text(), qr/database is locked, another copy of TicMambo is probably running/, 'busy: logged');
+    ok(has($in, 'f.zip') && has($in, 'f.tic'), 'busy: nothing touched');
+    $first->rollback;
+    $first->disconnect;
+    is(run_ticmambo(_preload => $short_wait), 0, 'free: exit code');
+    ok(has($dest, 'f.zip') && has($dest, 'f.tic'), 'free: pair moved');
+};
+
+subtest 'run aborted' => sub {
+    setup();
+    put($in, 'f.tic', std_tic('f.zip', 'x'));
+    run_ticmambo(WaitForFileDays => 3);
+    put($in, 'f.zip', 'x');
+    is(run_ticmambo(_preload => 'require DBI; no warnings; my $do = \&DBI::db::do;'
+        . ' *DBI::db::do = sub { die "simulated\n" if $_[1] =~ /^DELETE/; goto &$do }'), 1, 'exit code 1');
+    like(log_text(), qr/\[error\] run aborted: simulated/, 'logged');
+    ok(has($dest, 'f.zip') && has($dest, 'f.tic'), 'pair moved before the error stays moved');
+    is_deeply(db_tics(), ['f.tic'], 'database rolled back');
+
+    run_ticmambo();
+    like(log_text(), qr/\[warning\] f\.tic is no longer in InboundPath, forgetting it/, 'next run: lost tic logged');
+    is_deeply(db_tics(), [], 'next run: record deleted');
+};
+
+subtest 'record of a tic that cannot be stat()ed is kept' => sub {
+    setup();
+    put($in, 'f.tic', std_tic('none.zip', 'x'));
+    run_ticmambo(WaitForFileDays => 3);
+    is(run_ticmambo(WaitForFileDays => 3,
+        _preload => 'package Fake; *main::lstat = sub { $! = 13; return }; package main'), 2, 'exit code 2');
+    my @errors = log_text() =~ /\[error\] cannot stat f\.tic/g;
+    is(scalar @errors, 2, 'logged by process_tic and when looking for lost tics');
+    unlike(log_text(), qr/no longer in InboundPath/, 'not taken for lost');
+    is_deeply(db_tics(), ['f.tic'], 'record kept');
 };
 
 SKIP: {

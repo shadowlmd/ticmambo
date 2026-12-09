@@ -12,6 +12,7 @@
 
 use 5.016;
 use warnings;
+use constant { SQLITE_BUSY => 5, DAY => 86400 };
 
 our $VERSION = '1.0.0';
 
@@ -25,6 +26,7 @@ use File::Temp qw(tempfile);
 use FindBin;
 use Compress::Zlib qw(crc32);
 use POSIX qw(strftime);
+use Time::Duration qw(duration);
 use Unicode::Normalize qw(NFC);
 
 my $IS_WIN = $^O eq 'MSWin32';
@@ -35,16 +37,16 @@ if ($IS_WIN) {
 
 my %LEVELS = (error => 0, warning => 1, info => 2, debug => 3);
 
-# Keyword => [type, default]. Types: dir, path, bool, days, int, charset,
-# level, action.
+# Keyword => [type, default]. Types: dir, path, bool, int, charset, level,
+# action.
 my %OPTIONS = (
     InboundPath            => ['dir',     undef],
     DestPath               => ['dir',     undef],
     TicCharset             => ['charset', find_encoding('cp866')],
     IgnoreCase             => ['bool',    $IS_WIN ? 1 : 0],
-    WaitForFileDays        => ['days',    3],
+    WaitForFileDays        => ['int',     3],
     DeleteOrphanTics       => ['bool',    0],
-    WaitForHiddenTicDays   => ['days',    7],
+    WaitForHiddenTicDays   => ['int',     7],
     TouchFiles             => ['bool',    0],
     FixShortName           => ['bool',    0],
     AddFullname            => ['bool',    0],
@@ -88,7 +90,9 @@ else {
 logmsg('debug', "TicMambo $VERSION started, config " . disp($cfg_file));
 
 eval { open_db(); 1 } or do {
-    chomp(my $err = $@);
+    # $@ repeats the file name, as bytes.
+    my $err = $DBI::errstr // $@ =~ s/\s+\z//r;
+    $err .= ', another copy of TicMambo is probably running' if ($DBI::err // 0) == SQLITE_BUSY;
     logmsg('error', 'cannot open DatabaseFile ' . disp($cfg{DatabaseFile}) . ": $err");
     exit 1;
 };
@@ -112,7 +116,7 @@ eval {
     1;
 } or do {
     chomp(my $err = $@);
-    logmsg('error', 'database error: ' . $err);
+    logmsg('error', "run aborted: $err");
     exit 1;
 };
 closedir $dh;
@@ -156,6 +160,7 @@ sub load_config {
     $cfg{DatabaseFile} //= $file =~ s/(?:\.[^.\/\\]*)?\z/.db/r;
     # DBD::SQLite splits its connection string at ';'.
     die "'DatabaseFile' must not contain ';'\n" if $cfg{DatabaseFile} =~ /;/;
+    die "'DatabaseFile' must not be the config file\n" if $cfg{DatabaseFile} eq $file;
 
     for my $name (qw(InboundPath DestPath)) {
         die "'$name' is not set\n" unless defined $cfg{$name};
@@ -188,7 +193,7 @@ sub parse_value {
         return 0 if $value =~ /^no\z/i;
         return undef;
     }
-    return $value =~ /^[0-9]+\z/ ? $value + 0 : undef if $type eq 'days' || $type eq 'int';
+    return $value =~ /^[0-9]+\z/ ? $value + 0 : undef if $type eq 'int';
     return find_encoding($value) if $type eq 'charset';
     return exists $LEVELS{lc $value} ? lc $value : undef if $type eq 'level';
     return $value =~ /^(?:move|delete|keep)\z/i ? lc $value : undef if $type eq 'action';
@@ -220,25 +225,35 @@ sub is_regular {
 # The database remembers since when each tic in InboundPath has been
 # waiting, for each reason: 'hidden' or 'file' (for its file). auto_vacuum
 # returns the space of deleted records to the file system.
+#
+# The whole run is one write transaction, started here before anything is
+# done, so it also keeps a second copy of TicMambo with the same database
+# from running at the same time: that copy waits for up to
+# sqlite_busy_timeout and then fails.
 sub open_db {
     # SQLite takes file names in UTF-8 on Windows.
     my $name = $IS_WIN ? encode('UTF-8', disp($cfg{DatabaseFile})) : $cfg{DatabaseFile};
-    $db = DBI->connect("dbi:SQLite:dbname=$name", '', '',
-        { RaiseError => 1, PrintError => 0, AutoCommit => 1 });
-    # Takes effect only in a new database, before the table is created.
+    $db = DBI->connect("dbi:SQLite:dbname=$name", '', '', { RaiseError => 1, PrintError => 0, AutoCommit => 1 });
+    # Milliseconds. DBD::SQLite ignores it as an attribute of connect.
+    $db->sqlite_busy_timeout(30_000);
+    # Takes effect only in a new database, before the table is created, and
+    # only outside a transaction.
     $db->do('PRAGMA auto_vacuum = FULL');
-    $db->do('CREATE TABLE IF NOT EXISTS waiting (tic BLOB NOT NULL, reason TEXT NOT NULL,'
-        . ' since INTEGER NOT NULL, PRIMARY KEY (tic, reason))');
+    # DBD::SQLite starts it as BEGIN IMMEDIATE, which takes the write lock,
+    # but only with the next statement.
     $db->begin_work;
+    $db->do('CREATE TABLE IF NOT EXISTS waiting (tic TEXT NOT NULL, reason TEXT NOT NULL,'
+        . ' since INTEGER NOT NULL, PRIMARY KEY (tic, reason))');
 }
 
-# Returns how many days the tic has been waiting for $reason, and true if
-# it starts waiting now.
+# Returns how many seconds the tic has been waiting for $reason, and true
+# if it starts waiting now.
 sub waiting {
     my ($tic, $reason) = @_;
     my ($since) = $db->selectrow_array('SELECT since FROM waiting WHERE tic = ? AND reason = ?',
         undef, $tic, $reason);
-    return (($now - $since) / 86400, 0) if defined $since;
+    # The clock may have been set back.
+    return ($now > $since ? $now - $since : 0, 0) if defined $since;
     $db->do('INSERT INTO waiting (tic, reason, since) VALUES (?, ?, ?)', undef, $tic, $reason, $now);
     return (0, 1);
 }
@@ -269,14 +284,6 @@ sub forget_lost {
     }
 }
 
-# Days as "2 days 5 hours".
-sub duration {
-    my $hours = int($_[0] * 24);
-    my ($d, $h) = (int($hours / 24), $hours % 24);
-    my $s = sub { "$_[0] $_[1]" . ($_[0] == 1 ? '' : 's') };
-    return join ' ', ($d ? $s->($d, 'day') : ()), ($h || !$d ? $s->($h, 'hour') : ());
-}
-
 sub is_hidden {
     my ($path) = @_;
     return 0 unless $IS_WIN;
@@ -286,11 +293,11 @@ sub is_hidden {
 
 sub unhide {
     my ($path) = @_;
-    return unless is_hidden($path);
     my $attr;
-    Win32::File::GetAttributes($path, $attr)
-        && Win32::File::SetAttributes($path, $attr & ~Win32::File::HIDDEN())
-        or logmsg('warning', 'cannot clear hidden attribute of ' . disp($path));
+    my $ok = Win32::File::GetAttributes($path, $attr);
+    return if $ok && !($attr & Win32::File::HIDDEN());
+    $ok &&= Win32::File::SetAttributes($path, $attr & ~Win32::File::HIDDEN());
+    logmsg('warning', 'cannot clear hidden attribute of ' . disp($path)) unless $ok;
 }
 
 sub process_tic {
@@ -309,7 +316,9 @@ sub process_tic {
         return;
     }
 
-    if (is_hidden($tic_path) && (waiting($tic, 'hidden'))[0] < $cfg{WaitForHiddenTicDays}) {
+    if ($cfg{WaitForHiddenTicDays} && is_hidden($tic_path)
+        && (waiting($tic, 'hidden'))[0] < $cfg{WaitForHiddenTicDays} * DAY)
+    {
         logmsg('debug', "$tic_disp is hidden, skipping");
         return;
     }
@@ -416,29 +425,24 @@ sub process_tic {
         logmsg('info', "$tic_disp: $why, not all files could be checked, skipping");
         $rerun = 1;
     }
-    elsif ((length $long && !defined $l) || (length $short && !defined $s)) {
-        # The file may be there under a name that cannot be looked for.
-        # Running again will not change this.
-        logmsg('error', "$tic_disp: $why, skipping");
-    }
     else {
-        my ($days, $new) = waiting($tic, 'file');
-        if ($days < $cfg{WaitForFileDays}) {
+        my $wait = $cfg{WaitForFileDays} * DAY;
+        my ($waited, $new) = waiting($tic, 'file');
+        if ($waited < $wait) {
             # Logged once, when the tic starts waiting.
             if ($new) {
-                logmsg('info', "$tic_disp: $why, waiting " . duration($cfg{WaitForFileDays}));
+                logmsg('info', "$tic_disp: $why, waiting " . duration($wait));
             }
             else {
-                logmsg('debug', "$tic_disp: $why, waited " . duration($days)
-                    . ' of ' . duration($cfg{WaitForFileDays}));
+                logmsg('debug', "$tic_disp: $why, waited " . duration($waited) . ' of ' . duration($wait));
             }
         }
         elsif ($cfg{DeleteOrphanTics}) {
-            logmsg('info', "$tic_disp: $why, waited " . duration($days) . ', deleting tic');
+            logmsg('info', "$tic_disp: $why, waited " . duration($waited) . ', deleting tic');
             forget($tic) if delete_file($tic_path);
         }
         else {
-            logmsg('info', "$tic_disp: $why, waited " . duration($days) . ', moving tic');
+            logmsg('info', "$tic_disp: $why, waited " . duration($waited) . ', moving tic');
             forget($tic) if move_files($cfg{DestPath}, [$tic_path, $tic]);
         }
     }
@@ -560,16 +564,12 @@ sub name_key {
 
 # Returns a name from a tic as it is compared with names on disk (see
 # name_key) and in the file system encoding; or undef, undef and the reason
-# why it cannot be looked for; or nothing for an empty name.
+# why it is not looked for; or nothing for an empty name. A name that cannot
+# be represented in the file system encoding cannot be on disk, and a copy
+# found by it could not be given that name in DestPath.
 sub tic_name {
     my ($name) = @_;
     return unless length $name;
-    # No file on disk can have such a name; the mailer stored it under
-    # some other one.
-    if ($IS_WIN) {
-        return (undef, undef, 'ends with a dot or space, impossible on Windows') if $name =~ /[. ]\z/;
-        return (undef, undef, 'contains one of <>"|?*, impossible on Windows') if $name =~ /[<>"|?*]/;
-    }
     my $fs_name = eval { encode(locale_fs => $name, Encode::FB_CROAK | Encode::LEAVE_SRC) };
     return (undef, undef, 'cannot be represented in the file system encoding') unless defined $fs_name;
     return (name_key($name), $fs_name);
@@ -698,7 +698,7 @@ sub move_files {
         push @moved, [$src, $dst];
     }
     # The file echo processor must not overlook anything in DestPath.
-    if ($dir eq $cfg{DestPath}) {
+    if ($IS_WIN && $dir eq $cfg{DestPath}) {
         unhide($_->[1]) for @moved;
     }
     return 1;

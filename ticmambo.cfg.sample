@@ -34,8 +34,8 @@ DestPath d:\fido\inbound\fecho
 
 ; How many days a tic waits for a file that matches its Crc and Size,
 ; counted from the run that first found it without one. The wait is logged
-; once, when it starts. After that the tic is moved to DestPath without a
-; file or deleted (see DeleteOrphanTics). Default: 3.
+; when it starts and when it ends. After that the tic is moved to DestPath
+; without a file or deleted (see DeleteOrphanTics). Default: 3.
 ;
 ;WaitForFileDays 3
 
@@ -47,8 +47,9 @@ DestPath d:\fido\inbound\fecho
 
 ; Windows: how many days to skip a tic that has the hidden attribute,
 ; since it may still be being received, counted from the run that first
-; found it hidden. After that it is processed as usual. 0 - do not skip. Files and tics moved to DestPath always have the
-; attribute cleared. Default: 7.
+; found it hidden. After that it is processed as usual. 0 - do not skip.
+; Files and tics moved to DestPath always have the attribute cleared.
+; Default: 7.
 ;
 ;WaitForHiddenTicDays 7
 
@@ -106,7 +107,9 @@ CorruptTicPath d:\fido\inbound\corrupt
 
 ; SQLite database where TicMambo remembers since when each tic has been
 ; waiting (see WaitForFileDays and WaitForHiddenTicDays). Created if it does
-; not exist. Use a separate file for each config. Must not contain ';'.
+; not exist. Use a separate file for each config. A second copy of TicMambo
+; started with the same file waits for the first one for up to 30 seconds,
+; then exits with an error. Must not contain ';'.
 ; Default: the config file name with the extension .db (ticmambo.db).
 ;
 ;DatabaseFile d:\fido\ticmambo.db

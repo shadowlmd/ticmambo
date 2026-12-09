@@ -70,11 +70,13 @@ Perl 5.16 or later with the following modules:
   Perl);
 - `Encode::Locale`;
 - `DBI` and `DBD::SQLite`;
+- `Time::Duration`;
 - `Win32` and `Win32::File` (Windows only).
 
-Strawberry Perl includes all of them. On Linux, the others are usually
-available as distribution packages (for example `libencode-locale-perl` and
-`libdbd-sqlite3-perl` on Debian and Ubuntu).
+Strawberry Perl includes all of them but `Time::Duration`, which can be
+installed with `cpanm Time::Duration`. On Linux, the others are usually
+available as distribution packages (for example `libencode-locale-perl`,
+`libdbd-sqlite3-perl` and `libtime-duration-perl` on Debian and Ubuntu).
 
 ## Usage
 
@@ -87,9 +89,9 @@ Without an argument, `ticmambo.cfg` next to the script is used. Copy
 `DestPath` as the inbound in your file echo processor's config.
 
 Run TicMambo right before the file echo processor, for example from the
-same script or scheduler job. Do not start it from a mailer that can run
-several sessions at once: TicMambo has no locking, and two copies running
-at the same time get in each other's way.
+same script or scheduler job. Two copies with the same `DatabaseFile` never
+run at the same time: the second one waits for the first for up to 30
+seconds, then exits with an error without touching anything.
 
 The exit code is 0 after a normal run, 1 on an error, and 2 in the cases
 described below. Problems with individual tics and files are logged and do
