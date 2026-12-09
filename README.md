@@ -35,8 +35,9 @@ TicMambo handles every `*.tic` file in `InboundPath`:
    `Fullname`, has no `Crc`, has a `Size` that is not a decimal number or a
    `Crc` that is not a hexadecimal number of up to 8 digits, or names a
    file with a path, a drive letter, control characters, `.`, `..`, a
-   device name such as `CON` or `NUL`, or another tic. Such a tic is moved to `CorruptTicPath`,
-   deleted, or left in place, depending on `CorruptTicAction`.
+   device name such as `CON` or `NUL`, or another tic. Such a tic is moved
+   to `CorruptTicPath`, deleted, or left in place, depending on
+   `CorruptTicAction`.
 3. **Looking for the file.** The file is looked for by `Lfile` (or
    `Fullname`), then by `File`. Copies that the mailer renamed because a
    file with the same name already existed are found too, in all binkd

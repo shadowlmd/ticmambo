@@ -153,6 +153,8 @@ sub db_schema {
 sub waited {
     my ($name, $days) = @_;
     my $dbh = db_connect();
+    # As ticmambo.pl creates it.
+    $dbh->do('PRAGMA auto_vacuum = FULL');
     $dbh->do($SCHEMA =~ s/^CREATE TABLE /CREATE TABLE IF NOT EXISTS /r);
     $dbh->do('INSERT OR REPLACE INTO waiting VALUES (?, ?, ?)', undef, fsn($name), $_, time - $days * $DAY - 60)
         for qw(file hidden);
@@ -927,6 +929,7 @@ subtest 'existing files in DestPath' => sub {
     put($dest, 'f.tic', 'old tic');
     is(run_ticmambo(WaitForFileDays => 3), 2, 'orphan tic exists in dest: exit code');
     ok(has($in, 'f.tic'), 'orphan tic exists in dest: tic skipped');
+    is_deeply(db_tics(), ['f.tic'], 'orphan tic exists in dest: record kept');
 
     setup();
     put($in, 'f.zip', 'new');
@@ -988,10 +991,11 @@ subtest 'pair is moved all or none' => sub {
 subtest 'InboundPath cannot be read' => sub {
     setup();
     put($in, 'f.zip', 'x');
-    put($in, 'f.tic', std_tic('f.zip', 'x'));
+    put($in, 'f.tic', std_tic('f.zip', 'x'), 1);
     is(run_ticmambo(_preload => 'package Fake; *main::opendir = sub { $! = 13; 0 }; package main'),
         2, 'exit code');
     ok(has($in, 'f.tic') && has($in, 'f.zip'), 'nothing moved');
+    is_deeply(db_tics(), ['f.tic'], 'records kept');
     like(log_text(), qr/\[error\] cannot read InboundPath/, 'error logged');
 };
 
@@ -1074,7 +1078,7 @@ subtest 'tic or file gone before it is stat()ed' => sub {
     put($in, 'f.tic', std_tic('f.zip', 'x'));
     is(run_ticmambo(_preload => sprintf("package Fake; *main::lstat = $sub; package main", 'f\\.tic')),
         0, 'tic: exit code');
-    like(log_text(), qr/\[debug\] f\.tic is not a regular file, skipping/, 'tic: skipped');
+    like(log_text(), qr/\[debug\] f\.tic is gone or not a regular file, skipping/, 'tic: skipped');
 
     setup();
     put($in, 'f.zip', 'x');
@@ -1479,13 +1483,21 @@ subtest 'second copy waits for the first' => sub {
     my $short_wait = 'require DBI; DBI->install_driver("SQLite"); no warnings;'
         . ' my $t = \&DBI::db::sqlite_busy_timeout; *DBI::db::sqlite_busy_timeout = sub { $t->($_[0], 200) }';
 
-    # The first copy takes 3 s to check the file.
+    # The first copy takes 3 s to check the file. The second one is started
+    # once the first holds the lock.
     setup();
+    run_ticmambo();
     put($in, 'f.zip', 'x');
     put($in, 'f.tic', std_tic('f.zip', 'x'));
     my $pid = run_ticmambo(_background => 1, _preload => 'require Compress::Zlib; no warnings;'
         . ' my $c = \&Compress::Zlib::crc32; *Compress::Zlib::crc32 = sub { sleep 3; goto &$c }');
-    sleep 1;
+    my $probe = db_connect();
+    $probe->sqlite_busy_timeout(0);
+    for (my $n = 0; eval { $probe->do('BEGIN IMMEDIATE'); $probe->rollback; 1 }; $n++) {
+        die 'the first copy did not take the lock' if $n > 200;
+        select undef, undef, undef, 0.05;
+    }
+    $probe->disconnect;
     is(run_ticmambo(_preload => $short_wait), 1, 'second copy: exit code 1');
     like(log_text(), qr/database is locked, another copy of TicMambo is probably running/, 'second copy: logged');
     waitpid $pid, 0;
@@ -1564,7 +1576,7 @@ subtest 'config line endings' => sub {
         my $text = "\xEF\xBB\xBF; comment$eol${eol}InboundPath $in${eol}DestPath $dest$eol"
             . "CorruptTicAction Keep${eol}LogFile $log$eol";
         my $cfg = put($root, 'eol.cfg', $text);
-        is(run_quiet($^X, $SCRIPT, $cfg) >> 8, 0, "$name: config accepted");
+        is(exit_code(run_quiet($^X, $SCRIPT, $cfg)), 0, "$name: config accepted");
         ok(has($dest, 'f.zip'), "$name: config applied");
 
         put($root, 'eol.cfg', $text . "TouchFiles Maybe$eol");
@@ -1582,7 +1594,7 @@ subtest 'non-ASCII paths in a UTF-8 config' => sub {
     my ($r, $d, $l) = map { decode(locale_fs => $_) } $root, $dest, $log;
     my $cfg = put($root, 'utf8.cfg', encode('UTF-8', "InboundPath $r/входящие\r\nDestPath $d\r\n"
         . "CorruptTicAction Keep\r\nLogFile $l\r\n"));
-    is(run_quiet($^X, $SCRIPT, $cfg) >> 8, 0, 'config accepted');
+    is(exit_code(run_quiet($^X, $SCRIPT, $cfg)), 0, 'config accepted');
     ok(has($dest, 'f.zip') && has($dest, 'f.tic'), 'InboundPath found');
 };
 

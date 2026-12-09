@@ -107,10 +107,11 @@ CorruptTicPath d:\fido\inbound\corrupt
 
 ; SQLite database where TicMambo remembers since when each tic has been
 ; waiting (see WaitForFileDays and WaitForHiddenTicDays). Created if it does
-; not exist. Use a separate file for each config: a run forgets the tics
-; that are not in its own InboundPath. A second copy of TicMambo
-; started with the same file waits for the first one for up to 30 seconds,
-; then exits with an error. Must not contain ';'.
+; not exist. Its directory must be writable: SQLite creates a journal file
+; next to it during each run. Use a separate file for each config: a run
+; forgets the tics that are not in its own InboundPath. A second copy of
+; TicMambo started with the same file waits for the first one for up to 30
+; seconds, then exits with an error. Must not contain ';'.
 ; Default: the config file name with the extension .db (ticmambo.db).
 ;
 ;DatabaseFile d:\fido\ticmambo.db

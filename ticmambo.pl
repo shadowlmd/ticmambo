@@ -241,7 +241,8 @@ sub open_db {
     # DBD::SQLite.
     $db->sqlite_busy_timeout(30_000);
     # Takes effect only in a new database, before the table is created, and
-    # only outside a transaction.
+    # only outside a transaction. On an existing database it is still a
+    # short write, so a second copy already waits here.
     $db->do('PRAGMA auto_vacuum = FULL');
     # DBD::SQLite starts it as BEGIN IMMEDIATE, which takes the write lock,
     # but only with the next statement.
@@ -316,7 +317,7 @@ sub process_tic {
         return;
     }
     unless ($regular) {
-        logmsg('debug', "$tic_disp is not a regular file, skipping");
+        logmsg('debug', "$tic_disp is gone or not a regular file, skipping");
         return;
     }
 
@@ -364,7 +365,7 @@ sub process_tic {
             return corrupt_tic($tic, "file name '$name' $why");
         }
     }
-    return corrupt_tic($tic, 'no File or Lfile') unless length $long || length $short;
+    return corrupt_tic($tic, 'no File, Lfile or Fullname') unless length $long || length $short;
     return corrupt_tic($tic, "invalid Size '$kw{size}'")
         if defined $kw{size} && $kw{size} !~ /^[0-9]+\z/;
     return corrupt_tic($tic, 'no Crc') unless length($kw{crc} // '');
