@@ -14,7 +14,7 @@ use 5.016;
 use warnings;
 use constant DAY => 86400;
 
-our $VERSION = '1.0.0';
+our $VERSION = '1.1.0';
 
 use Cwd qw(abs_path);
 use DBI;
@@ -43,7 +43,7 @@ my %LEVELS = (error => 0, warning => 1, info => 2, debug => 3);
 my %OPTIONS = (
     InboundPath            => ['dir',     undef],
     DestPath               => ['dir',     undef],
-    TicCharset             => ['charset', find_encoding('cp866')],
+    TicCharset             => ['charset', 'cp866'],
     IgnoreCase             => ['bool',    $IS_WIN ? 1 : 0],
     WaitForFileDays        => ['int',     3],
     DeleteOrphanTics       => ['bool',    0],
@@ -61,6 +61,8 @@ my %OPTIONS = (
 );
 
 my %cfg;
+# TicCharset as an encoding; %cfg keeps its name as written in the config.
+my $tic_enc;
 my $log_fh;
 my $db;
 my $now = time;
@@ -68,6 +70,9 @@ my $now = time;
 # is not empty yet or because of an error that may be temporary: running
 # again after the file echo processor may move it to DestPath.
 my $rerun = 0;
+# The tic being handled, as text: every message logged meanwhile starts
+# with its name.
+our $log_tic;
 
 binmode STDERR, ':encoding(console_out)';
 
@@ -94,13 +99,13 @@ eval { open_db(); 1 } or do {
     # $@ repeats the file name, as bytes.
     my $err = $DBI::errstr // $@ =~ s/\s+\z//r;
     $err .= ', another copy of TicMambo is probably running' if ($DBI::err // 0) == SQLITE_BUSY;
-    logmsg('error', 'cannot open DatabaseFile ' . disp($cfg{DatabaseFile}) . ": $err");
+    logmsg('error', 'cannot open database ' . disp($cfg{DatabaseFile}) . ": $err");
     exit 1;
 };
 
 opendir(my $dh, $cfg{InboundPath}) or do {
     # It was a directory when the config was loaded, so this may be temporary.
-    logmsg('error', 'cannot read InboundPath ' . disp($cfg{InboundPath}) . ": $!, exit code 2");
+    logmsg('error', 'cannot read ' . disp($cfg{InboundPath}) . ": $!, exit code 2");
     exit 2;
 };
 # The whole run is one transaction: if it is interrupted, the database is
@@ -167,6 +172,7 @@ sub load_config {
     }
     die "'CorruptTicPath' must be set when 'CorruptTicAction' is Move\n"
         if $cfg{CorruptTicAction} eq 'move' && !defined $cfg{CorruptTicPath};
+    $tic_enc = find_encoding($cfg{TicCharset});
 
     my %real;
     for my $name (grep { $OPTIONS{$_}[0] eq 'dir' && defined $cfg{$_} } keys %OPTIONS) {
@@ -197,7 +203,7 @@ sub parse_value {
         return undef;
     }
     return $value =~ /^[0-9]+\z/ ? $value + 0 : undef if $type eq 'int';
-    return find_encoding($value) if $type eq 'charset';
+    return find_encoding($value) ? $value : undef if $type eq 'charset';
     return exists $LEVELS{lc $value} ? lc $value : undef if $type eq 'level';
     return $value =~ /^(?:move|delete|keep)\z/i ? lc $value : undef if $type eq 'action';
     die "internal error: unknown option type $type\n";
@@ -207,6 +213,7 @@ sub logmsg {
     my ($level, $msg) = @_;
     return if $LEVELS{$level} > $LEVELS{$cfg{LogLevel}};
     # Names from tics and from the disk may contain control characters.
+    $msg = "$log_tic: $msg" if defined $log_tic;
     $msg =~ s/([\x00-\x1f\x7f-\x9f])/sprintf '\\x%02X', ord $1/ge;
     printf $log_fh "%s [%s] %s\n", strftime('%Y-%m-%d %H:%M:%S', localtime), $level, $msg;
 }
@@ -279,12 +286,13 @@ sub forget_lost {
     $sth->execute;
     while (my ($tic) = $sth->fetchrow_array) {
         next if lstat File::Spec->catfile($cfg{InboundPath}, $tic);
+        local $log_tic = disp($tic);
         if ($!{ENOENT}) {
-            logmsg('warning', disp($tic) . ' is no longer in InboundPath, forgetting it');
+            logmsg('warning', 'no longer in ' . disp($cfg{InboundPath}) . ', forgetting it');
             forget($tic);
         }
         else {
-            logmsg('error', 'cannot stat ' . disp($tic) . ": $!");
+            logmsg('error', "cannot stat: $!");
         }
     }
 }
@@ -308,43 +316,46 @@ sub unhide {
 sub process_tic {
     my ($tic) = @_;
     my $tic_path = File::Spec->catfile($cfg{InboundPath}, $tic);
-    my $tic_disp = disp($tic);
+    local $log_tic = disp($tic);
 
     my $regular = is_regular($tic_path);
     unless (defined $regular) {
-        logmsg('error', "cannot stat $tic_disp: $!");
+        logmsg('error', "cannot stat: $!");
         $rerun = 1;
         return;
     }
     unless ($regular) {
-        logmsg('debug', "$tic_disp is gone or not a regular file, skipping");
+        logmsg('debug', 'gone or not a regular file, skipping');
         return;
     }
 
-    if ($cfg{WaitForHiddenTicDays} && is_hidden($tic_path)
-        && (waiting($tic, 'hidden'))[0] < $cfg{WaitForHiddenTicDays} * DAY)
-    {
-        logmsg('debug', "$tic_disp is hidden, skipping");
-        return;
+    if ($cfg{WaitForHiddenTicDays} && is_hidden($tic_path)) {
+        my $wait = $cfg{WaitForHiddenTicDays} * DAY;
+        my ($waited) = waiting($tic, 'hidden');
+        if ($waited < $wait) {
+            logmsg('debug', 'hidden, waited ' . duration($waited) . ' of ' . duration($wait));
+            return;
+        }
+        logmsg('debug', 'hidden, waited ' . duration($waited) . ', checking anyway');
     }
 
     my $size = (-s $tic_path) || 0;
-    return corrupt_tic($tic, "size $size exceeds MaxTicSize") if $size > $cfg{MaxTicSize};
+    return corrupt_tic($tic, "size $size exceeds $cfg{MaxTicSize}") if $size > $cfg{MaxTicSize};
     open my $fh, '<:raw', $tic_path or do {
-        logmsg('error', "cannot open $tic_disp: $!");
+        logmsg('error', "cannot open: $!");
         $rerun = 1;
         return;
     };
     my $data;
     unless (defined(read $fh, $data, $size)) {
-        logmsg('error', "cannot read $tic_disp: $!");
+        logmsg('error', "cannot read: $!");
         $rerun = 1;
         return;
     }
     close $fh;
 
-    my $text = eval { $cfg{TicCharset}->decode($data, Encode::FB_CROAK | Encode::LEAVE_SRC) };
-    return corrupt_tic($tic, 'not valid in TicCharset') unless defined $text;
+    my $text = eval { $tic_enc->decode($data, Encode::FB_CROAK | Encode::LEAVE_SRC) };
+    return corrupt_tic($tic, "not valid in $cfg{TicCharset}") unless defined $text;
     return corrupt_tic($tic, 'contains NUL characters') if $text =~ /\0/;
     $text =~ s/^\x{FEFF}//;
 
@@ -360,17 +371,19 @@ sub process_tic {
     my $short = $kw{file} // '';
     # Fullname is checked even when Lfile is used: file echo processors may
     # use it.
-    for my $name (grep { length } $kw{lfile} // '', $kw{fullname} // '', $short) {
+    for my $key (qw(Lfile Fullname File)) {
+        my $name = $kw{lc $key} // '';
+        next unless length $name;
         if (my $why = invalid_name($name)) {
-            return corrupt_tic($tic, "file name '$name' $why");
+            return corrupt_tic($tic, "field $key '$name' $why");
         }
     }
-    return corrupt_tic($tic, 'no File, Lfile or Fullname') unless length $long || length $short;
-    return corrupt_tic($tic, "invalid Size '$kw{size}'")
+    return corrupt_tic($tic, 'no field File, Lfile or Fullname') unless length $long || length $short;
+    return corrupt_tic($tic, "invalid field Size '$kw{size}'")
         if defined $kw{size} && $kw{size} !~ /^[0-9]+\z/;
-    return corrupt_tic($tic, 'no Crc') unless length($kw{crc} // '');
+    return corrupt_tic($tic, 'no field Crc') unless length($kw{crc} // '');
     # Some file echo processors drop leading zeros from Crc.
-    return corrupt_tic($tic, "invalid Crc '$kw{crc}'") unless $kw{crc} =~ /^[0-9A-Fa-f]{1,8}\z/;
+    return corrupt_tic($tic, "invalid field Crc '$kw{crc}'") unless $kw{crc} =~ /^[0-9A-Fa-f]{1,8}\z/;
 
     # Lfile (or Fullname), then the copies of it that the mailer renamed,
     # then File and its copies; each is a separate pass over InboundPath.
@@ -398,14 +411,14 @@ sub process_tic {
     if ($@) {
         # Without a full search the tic must not be taken for an orphan.
         chomp(my $err = $@);
-        logmsg('error', "$tic_disp: $err, skipping");
+        logmsg('error', "$err, skipping");
         $rerun = 1;
         return;
     }
     if ($found) {
         my ($file, $dest_name) = @$found;
         my $file_path = File::Spec->catfile($cfg{InboundPath}, $file);
-        logmsg('info', "$tic_disp: " . disp($file) . ' is good, moving'
+        logmsg('info', disp($file) . ' is good, moving to ' . disp($cfg{DestPath})
             . ($dest_name eq $file ? '' : ' as ' . disp($dest_name)));
         return unless move_files($cfg{DestPath}, [$file_path, $dest_name], [$tic_path, $tic]);
         forget($tic);
@@ -417,13 +430,13 @@ sub process_tic {
         return;
     }
     my $why = join '; ',
-        (length $long ? "$long_kw $long: " . ($l_why // 'not found') : ()),
-        (length $short ? "File $short: " . ($s_why // 'not found') : ());
+        (length $long ? $l_why // "$long not found" : ()),
+        (length $short ? $s_why // "$short not found" : ());
 
     if ($unread) {
         # The matching file may be among those that could not be read, so
         # the tic must not be taken for an orphan.
-        logmsg('info', "$tic_disp: $why, not all files could be checked, skipping");
+        logmsg('info', "$why, not all files could be checked, skipping");
         $rerun = 1;
     }
     else {
@@ -432,18 +445,18 @@ sub process_tic {
         if ($waited < $wait) {
             # Logged once, when the tic starts waiting.
             if ($new) {
-                logmsg('info', "$tic_disp: $why, waiting " . duration($wait));
+                logmsg('info', "$why, waiting " . duration($wait));
             }
             else {
-                logmsg('debug', "$tic_disp: $why, waited " . duration($waited) . ' of ' . duration($wait));
+                logmsg('debug', "$why, waited " . duration($waited) . ' of ' . duration($wait));
             }
         }
         elsif ($cfg{DeleteOrphanTics}) {
-            logmsg('info', "$tic_disp: $why, waited " . duration($waited) . ', deleting tic');
+            logmsg('info', "$why, waited " . duration($waited) . ', deleting tic');
             forget($tic) if delete_file($tic_path);
         }
         else {
-            logmsg('info', "$tic_disp: $why, waited " . duration($waited) . ', moving tic');
+            logmsg('info', "$why, waited " . duration($waited) . ', moving tic to ' . disp($cfg{DestPath}));
             forget($tic) if move_files($cfg{DestPath}, [$tic_path, $tic]);
         }
     }
@@ -454,7 +467,7 @@ sub process_tic {
 # without a BOM. On failure the tic is left as it is.
 sub edit_tic {
     my ($tic, $text, $kw, $dest_name) = @_;
-    my $tic_disp = disp($tic);
+    # %set: keyword => [new value, [what was done, what to do]], for the log.
     my (%set, %add);
 
     # File echo processors that only know File open the file by its short
@@ -467,25 +480,27 @@ sub edit_tic {
         my $short = Win32::GetShortPathName($path);
         $short = disp((File::Spec->splitpath($short))[2]) if defined $short;
         if (!defined $short) {
-            logmsg('warning', "$tic_disp: cannot get the short name of " . disp($dest_name));
+            logmsg('warning', 'cannot get the short name of ' . disp($dest_name) . ', field File left as is');
         }
         elsif ($short !~ /^[^. "*+,\/:;<=>?\[\\\]|]{1,8}(?:\.[^. "*+,\/:;<=>?\[\\\]|]{1,3})?\z/) {
-            logmsg('warning', "$tic_disp: " . disp($dest_name) . ' has no short name, File left as is');
+            logmsg('warning', disp($dest_name) . ' has no short name, field File left as is');
         }
         elsif (fc $short eq fc $kw->{file}) {
-            logmsg('debug', "$tic_disp: short name $short matches File");
+            logmsg('debug', "short name $short matches field File");
         }
-        elsif (!defined eval { $cfg{TicCharset}->encode($short, Encode::FB_CROAK | Encode::LEAVE_SRC) }) {
-            logmsg('warning', "$tic_disp: short name $short cannot be represented in TicCharset");
+        elsif (!defined eval { $tic_enc->encode($short, Encode::FB_CROAK | Encode::LEAVE_SRC) }) {
+            logmsg('warning', "short name $short cannot be represented in $cfg{TicCharset},"
+                . ' field File left as is');
         }
         else {
-            $set{file} = [$short, "File $kw->{file} -> $short"];
+            $set{file} = [$short, ["field File changed from $kw->{file} to $short",
+                "change field File from $kw->{file} to $short"]];
         }
     }
 
     if ($cfg{AddFullname} && length($kw->{lfile} // '') && !length($kw->{fullname} // '')) {
         if (defined $kw->{fullname}) {
-            $set{fullname} = [$kw->{lfile}, 'filled in empty Fullname'];
+            $set{fullname} = [$kw->{lfile}, ['empty field Fullname filled in', 'fill in empty field Fullname']];
         }
         else {
             $add{lfile} = 'Fullname';
@@ -511,7 +526,7 @@ sub edit_tic {
         }
         if (defined(my $name = $add{$key})) {
             splice @lines, ++$i, 0, "$name $kw->{$key}";
-            push @what, "added $name";
+            push @what, ["field $name added", "add field $name"];
         }
     }
 
@@ -520,7 +535,7 @@ sub edit_tic {
     my ($fh, $tmp) = eval { tempfile("$tic.XXXXXX", DIR => $cfg{DestPath}) };
     my $ok = defined $fh
         && binmode($fh)
-        && print({$fh} $cfg{TicCharset}->encode(join '', map { "$_\r\n" } @lines))
+        && print({$fh} $tic_enc->encode(join '', map { "$_\r\n" } @lines))
         && close($fh);
     my $err = defined $fh ? $! : $@ =~ s/\s+\z//r;
     if ($ok) {
@@ -534,10 +549,10 @@ sub edit_tic {
         $err = $!;
     }
     if ($ok) {
-        logmsg('info', "$tic_disp: " . join(', ', @what));
+        logmsg('info', join ' and ', map { $_->[0] } @what);
     }
     else {
-        logmsg('warning', "$tic_disp: cannot edit (" . join(', ', @what) . "): $err");
+        logmsg('warning', 'cannot ' . join(' and ', map { $_->[1] } @what) . ": $err");
         close $fh if defined $fh && defined fileno $fh;
         unlink $tmp if defined $tmp;
     }
@@ -572,7 +587,7 @@ sub tic_name {
     my ($name) = @_;
     return unless length $name;
     my $fs_name = eval { encode(locale_fs => $name, Encode::FB_CROAK | Encode::LEAVE_SRC) };
-    return (undef, undef, 'cannot be represented in the file system encoding') unless defined $fs_name;
+    return (undef, undef, "$name cannot be represented in the file system encoding") unless defined $fs_name;
     return (name_key($name), $fs_name);
 }
 
@@ -586,21 +601,21 @@ sub find_file {
     my ($kw, $why, $unread, $want) = @_;
 
     opendir(my $dh, $cfg{InboundPath})
-        or die 'cannot read InboundPath ' . disp($cfg{InboundPath}) . ": $!\n";
+        or die 'cannot read ' . disp($cfg{InboundPath}) . ": $!\n";
     while (defined(my $e = readdir $dh)) {
         my $text = disp($e);
         my $dest_name = $want->(name_key($text), $e) // next;
         my $path = File::Spec->catfile($cfg{InboundPath}, $e);
         my $regular = is_regular($path);
         if (defined $regular && !$regular) {
-            logmsg('debug', "$text is not a regular file, skipping");
+            logmsg('debug', "$text is not a regular file, ignoring it");
             next;
         }
-        my ($m, $io) = defined $regular ? mismatch($kw, $path) : ("cannot stat: $!", 1);
+        my ($m, $io) = defined $regular ? mismatch($kw, $path, $text) : ("cannot stat $text: $!", 1);
         if (defined $m) {
             $$why //= $m if $why;
             if ($io) {
-                logmsg('error', 'cannot check ' . disp($e) . ": $m");
+                logmsg('error', $m);
                 $$unread = 1;
             }
             next;
@@ -641,22 +656,22 @@ sub changed_end {
 }
 
 # Returns the reason why the file does not match the tic and, if the file
-# cannot be read, true; or undef.
+# cannot be read, true; or undef. $name is the file name for the reason.
 sub mismatch {
-    my ($kw, $path) = @_;
+    my ($kw, $path, $name) = @_;
 
     my $crc = $kw->{crc};
 
-    open my $fh, '<:raw', $path or return ("cannot open: $!", 1);
+    open my $fh, '<:raw', $path or return ("cannot open $name: $!", 1);
     my $size = -s $fh;
-    return "size is $size, tic says $kw->{size}" if defined $kw->{size} && $kw->{size} != $size;
+    return "$name has size $size, tic says $kw->{size}" if defined $kw->{size} && $kw->{size} != $size;
 
     my ($buf, $sum, $n) = ('', 0);
     $sum = crc32($buf, $sum) while $n = read $fh, $buf, 65536;
-    return ("read error: $!", 1) unless defined $n;
+    return ("cannot read $name: $!", 1) unless defined $n;
     close $fh;
 
-    return sprintf 'CRC is %08X, tic says %08X', $sum, hex $crc if $sum != hex $crc;
+    return sprintf '%s has CRC %08X, tic says %08X', $name, $sum, hex $crc if $sum != hex $crc;
     return undef;
 }
 
@@ -720,7 +735,8 @@ sub corrupt_tic {
     my $tic_path = File::Spec->catfile($cfg{InboundPath}, $tic);
     my $action = $cfg{CorruptTicAction};
 
-    logmsg('warning', disp($tic) . ": corrupt tic ($why), action: $action");
+    logmsg('warning', "corrupt ($why), " . ($action eq 'move' ? 'moving to ' . disp($cfg{CorruptTicPath})
+        : $action eq 'delete' ? 'deleting' : 'leaving in place'));
     # The tic may have a record.
     if ($action eq 'delete') {
         forget($tic) if delete_file($tic_path);

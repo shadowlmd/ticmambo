@@ -250,6 +250,7 @@ subtest 'good pair is moved, other files are left alone' => sub {
     ok(!has($in, 'file.zip') && !has($in, 'a.tic'), 'nothing left in inbound');
     ok(has($in, 'other.zip') && has($in, '00000001.pkt'), 'unrelated files untouched');
     is(slurp(catfile($dest, 'file.zip')), 'hello world', 'content intact');
+    like(log_text(), qr/\[info\] a\.tic: file\.zip is good, moving to \Q$dest\E$/m, 'logged with DestPath');
 };
 
 subtest 'tic extension is case insensitive' => sub {
@@ -374,21 +375,21 @@ subtest 'copies renamed by the mailer' => sub {
     put($in, 'f.tic', std_tic('file.zip', $c));
     run_ticmambo(WaitForFileDays => 3);
     ok(has($in, 'f.tic'), 'no matching file: tic waits');
-    like(log_text(), qr/f\.tic: File file\.zip: size is 5, tic says 13, waiting/, 'no matching file: reason logged');
+    like(log_text(), qr/f\.tic: file\.zip has size 5, tic says 13, waiting/, 'no matching file: reason logged');
     unlike(log_text(), qr/file\.zip\.\d/, 'no matching file: copies not mentioned');
 
     setup();
     put($in, "file.zip.$_", "wrong $_") for 1 .. 5;
     put($in, 'f.tic', std_tic('file.zip', $c));
     run_ticmambo(WaitForFileDays => 3);
-    like(log_text(), qr/f\.tic: File file\.zip: not found, waiting/, 'only non-matching copies: not found');
+    like(log_text(), qr/f\.tic: file\.zip not found, waiting/, 'only non-matching copies: not found');
     unlike(log_text(), qr/file\.zip\.\d/, 'only non-matching copies: copies not mentioned');
 
     setup();
     put($in, 'long name.zip', 'wrong');
     put($in, 'f.tic', tic_text('File LONGNA~1.ZIP', 'Lfile long name.zip', 'Crc ' . crc($c)));
     run_ticmambo(WaitForFileDays => 3);
-    like(log_text(), qr/f\.tic: Lfile long name\.zip: CRC is [0-9A-F]{8}, tic says [0-9A-F]{8}; File LONGNA~1\.ZIP: not found, waiting/,
+    like(log_text(), qr/f\.tic: long name\.zip has CRC [0-9A-F]{8}, tic says [0-9A-F]{8}; LONGNA~1\.ZIP not found, waiting/,
         'both names reported');
 
     # With IgnoreCase No, File that differs from Fullname only in case is a
@@ -418,7 +419,7 @@ subtest 'copies renamed by the mailer' => sub {
     put($in, 'FILE.ZIP', 'wrong');
     put($in, 'f.tic', tic_text('File FILE.ZIP', 'Fullname file.zip', 'Crc ' . crc($c)));
     run_ticmambo(IgnoreCase => 'Yes', WaitForFileDays => 3);
-    like(log_text(), qr/f\.tic: Fullname file\.zip: CRC is [0-9A-F]{8}, tic says [0-9A-F]{8}, waiting/,
+    like(log_text(), qr/f\.tic: FILE\.ZIP has CRC [0-9A-F]{8}, tic says [0-9A-F]{8}, waiting/,
         'IgnoreCase Yes: File same as Fullname but for case not looked for again');
 
     setup();
@@ -720,7 +721,7 @@ SKIP: {
         put($in, 'f.tic', $tic);
         is(run_ticmambo(WaitForFileDays => 3), 0, 'exit code');
         ok(has($in, 'f.tic'), 'tic waits as any other');
-        like(log_text(), qr/\[info\] f\.tic: Lfile .*: cannot be represented in the file system encoding; File TEST\.ZIP: not found, waiting 3 days/,
+        like(log_text(), qr/\[info\] f\.tic: .* cannot be represented in the file system encoding; TEST\.ZIP not found, waiting 3 days/,
             'reason logged');
 
         setup();
@@ -751,7 +752,7 @@ subtest 'tic not valid in TicCharset is corrupt' => sub {
     put($in, 'f.tic', tic_text('File f.zip', "Desc caf\xE9", 'Crc ' . crc('x')));
     is(run_ticmambo(TicCharset => 'UTF-8'), 0, 'exit code');
     ok(has($corrupt, 'f.tic') && has($in, 'f.zip'), 'tic in CorruptTicPath, file untouched');
-    like(log_text(), qr/f\.tic: corrupt tic \(not valid in TicCharset\)/, 'logged');
+    like(log_text(), qr/f\.tic: corrupt \(not valid in UTF-8\), moving to \Q$corrupt\E$/m, 'logged');
 };
 
 SKIP: {
@@ -845,6 +846,7 @@ subtest 'NUL bytes and oversized tics are corrupt' => sub {
     run_ticmambo(MaxTicSize => 2000);
     ok(has($corrupt, 'zero.tic'), 'tic with NUL in CorruptTicPath');
     ok(has($corrupt, 'big.tic'), 'oversized tic in CorruptTicPath');
+    like(log_text(), qr/big\.tic: corrupt \(size \d+ exceeds 2000\)/, 'oversized tic: size and limit logged');
     ok(has($in, 'f.zip'), 'file untouched');
     ok(has($in, 'limit.tic'), 'small tic processed normally');
 
@@ -913,7 +915,7 @@ SKIP: {
         ok(-p catfile($in, 'fifo.tic'), 'fifo tic ignored');
         ok(-p catfile($in, 'fifo.zip') && !has($dest, 'fifo.zip') && has($dest, 'fifo-ref.tic'), 'fifo data file not used');
         ok(-d catfile($in, 'dir.tic') && -d catfile($in, 'dir.zip') && has($dest, 'dir-ref.tic'), 'directories ignored');
-        like(log_text(), qr/\[debug\] dir\.zip is not a regular file, skipping/, 'directory data file logged');
+        like(log_text(), qr/\[debug\] dir-ref\.tic: dir\.zip is not a regular file, ignoring it/, 'directory data file logged');
     };
 }
 
@@ -956,7 +958,7 @@ subtest 'existing files in DestPath' => sub {
     put($dest, 'f.zip', 'old');
     mkdir catfile($dest, 'f.tic') or die $!;
     is(run_ticmambo(), 0, 'directory and file in dest: exit code');
-    like(log_text(), qr/\[error\] f\.tic is a directory in /, 'directory and file in dest: directory reported');
+    like(log_text(), qr/\[error\] f\.tic: f\.tic is a directory in /, 'directory and file in dest: directory reported');
 
     # move() would put the file into the directory.
     for my $overwrite (qw(Yes No)) {
@@ -967,7 +969,7 @@ subtest 'existing files in DestPath' => sub {
         is(run_ticmambo(OverwriteExisting => $overwrite), 0, "directory in dest, OverwriteExisting $overwrite: exit code");
         ok(has($in, 'f.zip') && has($in, 'f.tic') && !has($dest, 'f.tic'),
             "directory in dest, OverwriteExisting $overwrite: pair skipped");
-        like(log_text(), qr/\[error\] f\.zip is a directory in /, "directory in dest, OverwriteExisting $overwrite: logged");
+        like(log_text(), qr/\[error\] f\.tic: f\.zip is a directory in /, "directory in dest, OverwriteExisting $overwrite: logged");
     }
 
     setup();
@@ -994,7 +996,7 @@ subtest 'pair is moved all or none' => sub {
         2, 'exit code');
     ok(has($in, 'f.zip') && has($in, 'f.tic'), 'file moved back, tic in place');
     ok(!has($dest, 'f.zip') && !has($dest, 'f.tic'), 'nothing in DestPath');
-    like(log_text(), qr/cannot move \S*f\.tic to/, 'error logged');
+    like(log_text(), qr/f\.tic: cannot move \S*f\.tic to/, 'error logged');
 };
 
 subtest 'InboundPath cannot be read' => sub {
@@ -1005,7 +1007,7 @@ subtest 'InboundPath cannot be read' => sub {
         2, 'exit code');
     ok(has($in, 'f.tic') && has($in, 'f.zip'), 'nothing moved');
     is_deeply(db_tics(), ['f.tic'], 'records kept');
-    like(log_text(), qr/\[error\] cannot read InboundPath/, 'error logged');
+    like(log_text(), qr/\[error\] cannot read \Q$in\E: /, 'error logged');
 };
 
 subtest 'InboundPath cannot be read when looking for the file' => sub {
@@ -1018,7 +1020,7 @@ subtest 'InboundPath cannot be read when looking for the file' => sub {
     is(run_ticmambo(DeleteOrphanTics => 'Yes', WaitForFileDays => 3,
         _preload => "package Fake; my \$n = 0; *main::opendir = $sub; package main"), 2, 'exit code');
     ok(has($in, 'f.tic') && has($in, 'f.zip'), 'old tic not taken for an orphan');
-    like(log_text(), qr/\[error\] f\.tic: cannot read InboundPath [^\n]*, skipping/, 'error logged');
+    like(log_text(), qr/\[error\] f\.tic: cannot read \Q$in\E: [^\n]*, skipping/, 'error logged');
 };
 
 SKIP: {
@@ -1038,7 +1040,7 @@ SKIP: {
             is(run_ticmambo(WaitForFileDays => 3, DeleteOrphanTics => $delete), 2,
                 "unreadable file, DeleteOrphanTics $delete: exit code");
             ok(has($in, 'f.tic') && has($in, 'f.zip'), "unreadable file, DeleteOrphanTics $delete: left in place");
-            like(log_text(), qr/\[error\] cannot check f\.zip/, "unreadable file, DeleteOrphanTics $delete: error logged");
+            like(log_text(), qr/\[error\] f\.tic: cannot open f\.zip/, "unreadable file, DeleteOrphanTics $delete: error logged");
         }
 
         # readdir works, lstat fails.
@@ -1050,14 +1052,14 @@ SKIP: {
         chmod 0755, $in;
         is($rc, 2, 'InboundPath not searchable: exit code');
         ok(has($in, 'f.tic') && has($in, 'f.zip'), 'InboundPath not searchable: left in place');
-        like(log_text(), qr/\[error\] cannot stat f\.tic/, 'InboundPath not searchable: error logged');
+        like(log_text(), qr/\[error\] f\.tic: cannot stat/, 'InboundPath not searchable: error logged');
 
         setup();
         chmod 0, put($in, 'f.zip.1', 'x');
         put($in, 'f.tic', std_tic('f.zip', 'x'), 10);
         is(run_ticmambo(WaitForFileDays => 3), 2, 'unreadable renamed copy: exit code');
         ok(has($in, 'f.tic') && !has($dest, 'f.tic'), 'unreadable renamed copy: tic left in place');
-        like(log_text(), qr/\[error\] cannot check f\.zip\.1/, 'unreadable renamed copy: error logged');
+        like(log_text(), qr/\[error\] f\.tic: cannot open f\.zip\.1/, 'unreadable renamed copy: error logged');
 
         # Running again may help with the unreadable file, so 2 wins.
         {
@@ -1087,7 +1089,7 @@ subtest 'tic or file gone before it is stat()ed' => sub {
     put($in, 'f.tic', std_tic('f.zip', 'x'));
     is(run_ticmambo(_preload => sprintf("package Fake; *main::lstat = $sub; package main", 'f\\.tic')),
         0, 'tic: exit code');
-    like(log_text(), qr/\[debug\] f\.tic is gone or not a regular file, skipping/, 'tic: skipped');
+    like(log_text(), qr/\[debug\] f\.tic: gone or not a regular file, skipping/, 'tic: skipped');
 
     setup();
     put($in, 'f.zip', 'x');
@@ -1108,7 +1110,7 @@ subtest 'file cannot be stat()ed' => sub {
         is(run_ticmambo(WaitForFileDays => 3, DeleteOrphanTics => $delete,
             _preload => "package Fake; *main::lstat = $sub; package main"), 2, "DeleteOrphanTics $delete: exit code");
         ok(has($in, 'f.tic') && has($in, 'f.zip'), "DeleteOrphanTics $delete: old tic not taken for an orphan");
-        like(log_text(), qr/\[error\] cannot check f\.zip: cannot stat/, "DeleteOrphanTics $delete: error logged");
+        like(log_text(), qr/\[error\] f\.tic: cannot stat f\.zip/, "DeleteOrphanTics $delete: error logged");
     }
 };
 
@@ -1123,7 +1125,7 @@ subtest 'read errors' => sub {
     put($in, 'f.tic', std_tic('f.zip', 'x'));
     is(run_ticmambo(_preload => "package Fake; *main::read = $tic_err; package main"), 2, 'tic: exit code');
     ok(has($in, 'f.tic') && has($in, 'f.zip'), 'tic: left in place');
-    like(log_text(), qr/\[error\] cannot read f\.tic/, 'tic: error logged');
+    like(log_text(), qr/\[error\] f\.tic: cannot read/, 'tic: error logged');
 
     setup();
     put($in, 'f.zip', 'x');
@@ -1131,7 +1133,7 @@ subtest 'read errors' => sub {
     is(run_ticmambo(WaitForFileDays => 3, DeleteOrphanTics => 'Yes',
         _preload => "package Fake; *main::read = $file_err; package main"), 2, 'file: exit code');
     ok(has($in, 'f.tic') && has($in, 'f.zip'), 'file: old tic not taken for an orphan');
-    like(log_text(), qr/\[error\] cannot check f\.zip: read error/, 'file: error logged');
+    like(log_text(), qr/\[error\] f\.tic: cannot read f\.zip/, 'file: error logged');
 };
 
 subtest 'TouchFiles' => sub {
@@ -1153,7 +1155,7 @@ subtest 'TouchFiles' => sub {
     is(run_ticmambo(TouchFiles => 'Yes', _preload => 'package Fake; *main::utime = sub { $! = 1; 0 }; package main'),
         0, 'cannot touch: exit code');
     ok(has($dest, 'f.zip') && has($dest, 'f.tic'), 'cannot touch: pair moved anyway');
-    like(log_text(), qr/\[warning\] cannot touch f\.zip/, 'cannot touch: logged');
+    like(log_text(), qr/\[warning\] f\.tic: cannot touch f\.zip/, 'cannot touch: logged');
 };
 
 subtest 'AddFullname' => sub {
@@ -1170,7 +1172,7 @@ subtest 'AddFullname' => sub {
     is(slurp(catfile($dest, 'f.tic')), $want, 'Fullname added after Lfile, the rest intact');
     ok(time - (stat catfile($dest, 'f.tic'))[9] > 9 * $DAY, 'tic mtime preserved');
     is_deeply(dir_names($dest), [sort 'f.tic', 'Длинное имя.zip'], 'no temporary file left');
-    like(log_text(), qr/f\.tic: added Fullname/, 'logged');
+    like(log_text(), qr/f\.tic: field Fullname added/, 'logged');
 
     setup();
     put($in, 'Длинное имя.zip', $c);
@@ -1228,7 +1230,7 @@ subtest 'AddFullname' => sub {
         0, 'cannot write: exit code');
     is(slurp(catfile($dest, 'f.tic')), $tic, 'cannot write: tic moved unchanged');
     ok(has($dest, 'Длинное имя.zip'), 'cannot write: file moved anyway');
-    like(log_text(), qr/f\.tic: cannot edit \(added Fullname\): simulated/, 'cannot write: logged');
+    like(log_text(), qr/f\.tic: cannot add field Fullname: simulated/, 'cannot write: logged');
 
     # A file in DestPath with the name of the tic plus some suffix is not
     # taken for a temporary file.
@@ -1238,7 +1240,7 @@ subtest 'AddFullname' => sub {
     put($in, 'f.tic', $tic);
     run_ticmambo(AddFullname => 'Yes');
     is(slurp(catfile($dest, 'f.tic.tmp')), 'data', 'f.tic.tmp in DestPath untouched');
-    like(log_text(), qr/f\.tic: added Fullname/, 'tic edited anyway');
+    like(log_text(), qr/f\.tic: field Fullname added/, 'tic edited anyway');
 
     unless ($IS_WIN) {
         setup();
@@ -1307,8 +1309,8 @@ SKIP: {
     subtest 'FixShortName: no short name (simulated)' => sub {
         my $c = 'long';
         my $tic = tic_text('File WRONG~9.ZIP', 'Lfile Long File Name.zip', 'Crc ' . crc($c));
-        for my $t (['8.3 names disabled', 'sub { $_[0] }', qr/has no short name, File left as is/],
-                   ['GetShortPathName fails', 'sub { undef }', qr/cannot get the short name/]) {
+        for my $t (['8.3 names disabled', 'sub { $_[0] }', qr/has no short name, field File left as is/],
+                   ['GetShortPathName fails', 'sub { undef }', qr/cannot get the short name of .*, field File left as is/]) {
             my ($label, $sub, $warning) = @$t;
             setup();
             put($in, 'Long File Name.zip', $c);
@@ -1388,20 +1390,20 @@ subtest 'waiting for the file' => sub {
     set_mtime(put($in, 'f.tic', std_tic('none.zip', 'x')), 10);
     run_ticmambo(WaitForFileDays => 3);
     ok(has($in, 'f.tic'), 'tic with an old file time waits');
-    like(log_text(), qr/f\.tic: File none\.zip: not found, waiting 3 days/, 'wait logged with its length');
+    like(log_text(), qr/f\.tic: none\.zip not found, waiting 3 days/, 'wait logged with its length');
     is_deeply(db_tics(), ['f.tic'], 'tic recorded');
 
     unlink $log;
     run_ticmambo(WaitForFileDays => 3, LogLevel => 'info');
     is(log_text(), '', 'second run: nothing logged at info');
     run_ticmambo(WaitForFileDays => 3);
-    like(log_text(), qr/f\.tic: File none\.zip: not found, waited \d+ seconds? of 3 days/, 'second run: debug message');
+    like(log_text(), qr/f\.tic: none\.zip not found, waited \d+ seconds? of 3 days/, 'second run: debug message');
 
     waited('f.tic', 1.5);
     run_ticmambo(WaitForFileDays => 1);
     ok(has($dest, 'f.tic'), 'tic moved when the wait is over');
-    like(log_text(), qr/f\.tic: File none\.zip: not found, waited 1 day and 12 hours, moving tic/, 'how long it waited logged');
-    unlike(log_text(), qr/no longer in InboundPath/, 'nothing lost');
+    like(log_text(), qr/f\.tic: none\.zip not found, waited 1 day and 12 hours, moving tic to \S*dest/, 'how long it waited logged');
+    unlike(log_text(), qr/no longer in /, 'nothing lost');
     is_deeply(db_tics(), [], 'record deleted');
 
     setup();
@@ -1420,7 +1422,7 @@ subtest 'waiting for the file' => sub {
     run_ticmambo(WaitForFileDays => 3);
     is_deeply(db_tics(), ['g.tic'], 'record of a tic gone from InboundPath deleted');
 
-    like(log_text(), qr/\[warning\] f\.tic is no longer in InboundPath, forgetting it/, 'lost tic logged');
+    like(log_text(), qr/\[warning\] f\.tic: no longer in \Q$in\E, forgetting it/, 'lost tic logged');
 
     # The clock was set back after the tic started waiting.
     setup();
@@ -1435,7 +1437,7 @@ subtest 'waiting for the file' => sub {
     run_ticmambo();
     ok(has($corrupt, 'f.tic'), 'corrupt tic moved');
     is_deeply(db_tics(), [], 'record of a corrupt tic deleted');
-    unlike(log_text(), qr/no longer in InboundPath/, 'corrupt tic is not lost');
+    unlike(log_text(), qr/no longer in /, 'corrupt tic is not lost');
 
 };
 
@@ -1467,12 +1469,12 @@ subtest 'DatabaseFile' => sub {
     setup();
     put($in, 'f.tic', std_tic('none.zip', 'x'));
     is(run_ticmambo(DatabaseFile => catfile($root, 'no', 'such.db')), 1, 'cannot open: exit code 1');
-    like(log_text(), qr/cannot open DatabaseFile/, 'cannot open: logged');
+    like(log_text(), qr/cannot open database /, 'cannot open: logged');
     ok(has($in, 'f.tic'), 'cannot open: tic left alone');
 
     setup();
     is(run_ticmambo(DatabaseFile => catfile($root, fsn('нет'), fsn('база.db'))), 1, 'non-ASCII name: exit code 1');
-    like(log_text(), qr{cannot open DatabaseFile \S*нет\S+база\.db: unable to open database file$}m,
+    like(log_text(), qr{cannot open database \S*нет\S+база\.db: unable to open database file$}m,
         'non-ASCII name: reported readably, once');
 
     setup();
@@ -1541,7 +1543,7 @@ subtest 'run aborted' => sub {
     is_deeply(db_tics(), ['f.tic'], 'database rolled back');
 
     run_ticmambo();
-    like(log_text(), qr/\[warning\] f\.tic is no longer in InboundPath, forgetting it/, 'next run: lost tic logged');
+    like(log_text(), qr/\[warning\] f\.tic: no longer in \Q$in\E, forgetting it/, 'next run: lost tic logged');
     is_deeply(db_tics(), [], 'next run: record deleted');
 };
 
@@ -1551,9 +1553,9 @@ subtest 'record of a tic that cannot be stat()ed is kept' => sub {
     run_ticmambo(WaitForFileDays => 3);
     is(run_ticmambo(WaitForFileDays => 3,
         _preload => 'package Fake; *main::lstat = sub { $! = 13; return }; package main'), 2, 'exit code 2');
-    my @errors = log_text() =~ /\[error\] cannot stat f\.tic/g;
+    my @errors = log_text() =~ /\[error\] f\.tic: cannot stat/g;
     is(scalar @errors, 2, 'logged by process_tic and when looking for lost tics');
-    unlike(log_text(), qr/no longer in InboundPath/, 'not taken for lost');
+    unlike(log_text(), qr/no longer in /, 'not taken for lost');
     is_deeply(db_tics(), ['f.tic'], 'record kept');
 };
 
